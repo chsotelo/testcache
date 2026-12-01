@@ -85,7 +85,7 @@ The installer uses the prebuilt `bin/tc` of a release archive, or, in a source c
 
 The installer:
 
-- writes a marked block to `~/.zshenv` (or `$ZDOTDIR/.zshenv`), and also to `~/.bashrc` when your login shell is bash, exporting `pnpm_config_script_shell` (pnpm 11 reads the script shell only from the environment) and adding `--require <prefix>/lib/testcache/node-preload.cjs` to `NODE_OPTIONS`, keeping a `.tc-backup` copy;
+- writes a marked block to `~/.zshenv` (or `$ZDOTDIR/.zshenv`), and also to `~/.bashrc` when your login shell is bash, putting `<prefix>/bin` on `PATH` when it is not there yet, exporting `pnpm_config_script_shell` (pnpm 11 reads the script shell only from the environment) and adding `--require <prefix>/lib/testcache/node-preload.cjs` to `NODE_OPTIONS`, keeping a `.tc-backup` copy;
 - sets `script-shell` in the user `.npmrc` (npm, pnpm 9/10), unless another script shell is already configured there, which it leaves alone;
 - writes the preload to `<prefix>/lib/testcache/node-preload.cjs` after checking it in a real Node process.
 

@@ -100,10 +100,14 @@ case "$PRELOAD" in
     ;;
 esac
 
+in_path=1
 case ":${PATH:-}:" in
   *":$INSTALL_DIR:"*) ;;
-  *) echo "Note: $INSTALL_DIR is not in PATH" ;;
+  *) in_path=0 ;;
 esac
+if [ "$in_path" -eq 0 ] && [ "$activate" -eq 0 ]; then
+  echo "Note: $INSTALL_DIR is not in PATH. Add it to run tc by name: export PATH=\"$INSTALL_DIR:\$PATH\""
+fi
 
 if [ "$activate" -eq 0 ]; then
   echo "Not activated (--no-integrations)."
@@ -122,6 +126,11 @@ write_env_block() {
   {
     printf '%s\n' "$BLOCK_BEGIN"
     printf '%s\n' "# Serves Vitest runs through tc. Off: TC_DISABLE=1. Check: tc doctor. Remove: $UNINSTALLER"
+    # Lets a new shell find tc by name. A no-op when the directory is already in PATH.
+    printf '%s\n' "case \":\${PATH:-}:\" in"
+    printf '%s\n' "  *\":$INSTALL_DIR:\"*) ;;"
+    printf '%s\n' "  *) export PATH=\"$INSTALL_DIR:\$PATH\" ;;"
+    printf '%s\n' "esac"
     printf 'export pnpm_config_script_shell="%s"\n' "$TC_SHELL"
     if [ "$preload" -eq 1 ]; then
       # Added once per shell tree, and only while the file exists.
@@ -144,6 +153,9 @@ for rc in "${rc_files[@]}"; do
   write_env_block "$rc"
 done
 rc_list="${rc_files[*]}"
+if [ "$in_path" -eq 0 ]; then
+  echo "Added $INSTALL_DIR to PATH: $rc_list (open a new shell, or: export PATH=\"$INSTALL_DIR:\$PATH\")"
+fi
 echo "Activated for pnpm 11+: $rc_list (open a new shell, or: export pnpm_config_script_shell=\"$TC_SHELL\")"
 if [ "$preload" -eq 1 ]; then
   echo "Activated the Node preload: $rc_list add --require $PRELOAD to NODE_OPTIONS (open a new shell)"
