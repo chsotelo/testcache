@@ -30,8 +30,20 @@ type runEnv struct {
 	envPairs     []fingerprint.EnvPair
 	quarantine   *quarantineIndex
 	verbose      bool
+	// projects describes the Vitest projects the last run resolved. Zero value means the
+	// config declares none, and every key stays what a suite without projects computes.
+	projects projectScope
 	// trace is nil unless the caller keeps a run log; its methods accept a nil receiver.
 	trace *runlog.Trace
+	// paths is created by realPaths when the first result of a run is stored.
+	paths *realPaths
+}
+
+func (e *runEnv) realPaths() *realPaths {
+	if e.paths == nil {
+		e.paths = newRealPaths(e.proj.RepoRoot, e.store.RuntimeDir())
+	}
+	return e.paths
 }
 
 // discoveryMemo remembers which discovery record this process used.
@@ -81,7 +93,7 @@ func (r *Runner) prepareEnv(workDir string, parsed ParsedArgs, allowNode bool, s
 		node:         node,
 		nodeVer:      node.version,
 		nodeUncached: node.uncached,
-		cfgInputsKey: cache.ConfigInputsKey(relSlashPath(proj.RepoRoot, proj.ProjectRoot), relSlashPath(proj.RepoRoot, proj.BaseConfigFile), parsed.Mode),
+		cfgInputsKey: cache.ConfigInputsKey(relSlashPath(proj.RepoRoot, proj.ProjectRoot), relSlashPath(proj.RepoRoot, proj.BaseConfigFile), parsed.Mode, ""),
 		quarantine:   loadQuarantineIndex(store),
 		verbose:      verbose,
 	}
@@ -105,7 +117,27 @@ func (e *runEnv) loadBaseInputs() error {
 		envKeys = append(append([]string(nil), envKeys...), e.cfgInputs.EnvKeys...)
 	}
 	e.envPairs = fingerprint.CollectAllowlistedEnv(envKeys)
+	e.restoreProjects()
+	e.loadProjectInputs()
 	return nil
+}
+
+// loadProjectInputs reads the main-process files recorded for each Vitest project, so a key
+// computed before the run already covers that project's own setup files.
+func (e *runEnv) loadProjectInputs() {
+	if !e.projects.active {
+		return
+	}
+	root := relSlashPath(e.proj.RepoRoot, e.proj.ProjectRoot)
+	configFile := relSlashPath(e.proj.RepoRoot, e.proj.BaseConfigFile)
+	for name, id := range e.projects.byName {
+		rec := e.store.LoadConfigInputs(cache.ConfigInputsKey(root, configFile, "", name))
+		if rec == nil {
+			continue
+		}
+		id.inputFiles = rec.Files
+		e.projects.byName[name] = id
+	}
 }
 
 func configureHasher(hasher *fingerprint.Hasher, normalizeHash, verbose bool, stderr io.Writer) {

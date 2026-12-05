@@ -68,7 +68,7 @@ func (e *runEnv) hashKnownInputs(st *targetState) ([]cache.DepHash, []cache.Glob
 	var globs []cache.GlobDep
 	if rec, _ := e.store.LoadDeps(st.baseKey); rec != nil {
 		paths, globs = rec.Deps, rec.Globs
-	} else if meta, _ := e.store.LoadTestMeta(relSlashPath(e.proj.RepoRoot, st.absPath)); meta != nil {
+	} else if meta, _ := e.store.LoadTestMeta(pairKey(e.proj.RepoRoot, st.project, st.absPath)); meta != nil {
 		for _, d := range meta.LastPassDeps {
 			paths = append(paths, d.Path)
 		}

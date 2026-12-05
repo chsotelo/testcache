@@ -46,7 +46,8 @@ func (r *Runner) Explain(ctx context.Context, opts ExplainOptions) ([]ExplainEnt
 		return nil, err
 	}
 
-	entries := make([]ExplainEntry, 0, len(disc.Cacheable)+len(disc.ExcludedByTC)+len(disc.ExcludedByVitest)+len(disc.MissingTargets))
+	selected := selectedTargets(disc, parsed)
+	entries := make([]ExplainEntry, 0, len(selected.cacheable)+len(selected.excluded)+len(disc.ExcludedByVitest)+len(disc.MissingTargets))
 	for _, abs := range disc.MissingTargets {
 		entries = append(entries, ExplainEntry{Path: relSlashPath(env.proj.ProjectRoot, abs), Reason: "missing file"})
 	}
@@ -55,16 +56,25 @@ func (r *Runner) Explain(ctx context.Context, opts ExplainOptions) ([]ExplainEnt
 			entries = append(entries, ExplainEntry{Path: relSlashPath(env.proj.ProjectRoot, abs), Reason: "excluded by vitest config"})
 		}
 	}
-	for _, abs := range disc.ExcludedByTC {
-		entries = append(entries, ExplainEntry{Path: relSlashPath(env.proj.ProjectRoot, abs), Reason: "excluded by testcache.json"})
+	for _, target := range selected.excluded {
+		id, _ := env.projects.lookup(target.ProjectName)
+		if id.name == "" {
+			id.name = target.ProjectName
+		}
+		rel := printedPath(env.proj.ProjectRoot, id, target.File)
+		entries = append(entries, ExplainEntry{Path: displayPath(rel, target.ProjectName), Reason: "excluded by testcache.json"})
 	}
 
-	states, err := r.buildTargetStates(env, parsed, disc.Cacheable)
+	states, err := r.buildTargetStates(env, parsed, selected.cacheable)
 	if err != nil {
 		return nil, err
 	}
 	for _, st := range states {
-		relRepo := relSlashPath(env.proj.RepoRoot, st.absPath)
+		relRepo := pairKey(env.proj.RepoRoot, st.project, st.absPath)
+		if st.uncacheable != "" {
+			entries = append(entries, ExplainEntry{Path: st.relPath, Cached: false, Reason: st.uncacheable})
+			continue
+		}
 		if qEntry, quarantined := env.quarantine.lookupEntry(relRepo); quarantined {
 			entries = append(entries, ExplainEntry{
 				Path:   st.relPath,
@@ -85,7 +95,7 @@ func (r *Runner) Explain(ctx context.Context, opts ExplainOptions) ([]ExplainEnt
 }
 
 func diagnoseMiss(env *runEnv, parsed ParsedArgs, st *targetState) string {
-	relRepo := relSlashPath(env.proj.RepoRoot, st.absPath)
+	relRepo := pairKey(env.proj.RepoRoot, st.project, st.absPath)
 	meta, oldFmt := env.store.LoadTestMeta(relRepo)
 	if oldFmt != "" {
 		return fmt.Sprintf("cache format version changed (%s→%s)", oldFmt, cache.FormatVersion)

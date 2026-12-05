@@ -90,6 +90,9 @@ var nonCacheableKeyFlags = map[string]bool{
 	"--silent": true, "--hideSkippedTests": true,
 	// Only the exit code of a run that selects no file depends on it, never a file's result.
 	"--passWithNoTests": true,
+	// --project selects pairs the way --shard selects files: a full-run entry serves a
+	// filtered run, and the filter is applied to the discovered pairs, not hashed into the key.
+	"--project": true, "-p": true,
 }
 
 var discoveryRelevantFlags = map[string]bool{

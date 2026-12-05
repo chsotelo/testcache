@@ -141,3 +141,31 @@ func TestHasherDirectoryAndEnvKeys(t *testing.T) {
 		t.Fatalf("expected env set vs unset to produce different full keys")
 	}
 }
+
+// A path below a file cannot exist: the system answers ENOTDIR, and that is "missing", not an
+// error. Once the file becomes a directory holding it, the answer changes.
+func TestHashDependencyTreatsPathBelowAFileAsMissing(t *testing.T) {
+	dir := t.TempDir()
+	parent := filepath.Join(dir, "App.vue")
+	if err := os.WriteFile(parent, []byte("<template />\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	probe := filepath.Join(parent, "tsconfig.json")
+	h := NewHasher(dir, nil, nil)
+	got, err := h.HashDependency(probe)
+	if err != nil || got != string(hashMissing) {
+		t.Fatalf("HashDependency(%s) = %q, %v; want %q", probe, got, err, hashMissing)
+	}
+	if err := os.Remove(parent); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(parent, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(probe, []byte("{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if after, err := NewHasher(dir, nil, nil).HashDependency(probe); err != nil || after == got {
+		t.Fatalf("after the file appeared: %q, %v; want a hash other than %q", after, err, got)
+	}
+}

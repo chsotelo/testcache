@@ -189,3 +189,32 @@ func TestRevalidateRateConfigMergeAndClamp(t *testing.T) {
 		t.Fatalf("expected clamped RevalidateRate=1, got %+v err=%v", cfgClamped, err)
 	}
 }
+
+// Without a configured cap tc passes no worker limit, so Vitest and the project decide.
+func TestMaxWorkersIsUnsetByDefault(t *testing.T) {
+	t.Setenv("TESTCACHE_CONFIG_DIR", t.TempDir())
+	dir := t.TempDir()
+	cfg, _, err := Load(dir, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.MaxWorkers != 0 {
+		t.Fatalf("MaxWorkers = %d, want 0 (unset)", cfg.MaxWorkers)
+	}
+}
+
+// How many files run at once cannot change an isolated file's result: a cache saved with one
+// worker limit must be found by a run with another.
+func TestConfigHashIgnoresConcurrencySettings(t *testing.T) {
+	base := Config{Exclude: []string{"a"}, Env: []string{"X"}, NormalizeHash: true, MaxWorkers: 2, MaxConcurrentRuns: 1}
+	other := base
+	other.MaxWorkers, other.MaxConcurrentRuns = 7, 3
+	if hashConfig(base) != hashConfig(other) {
+		t.Fatal("maxWorkers and maxConcurrentRuns must not change the config hash")
+	}
+	changed := base
+	changed.Env = []string{"Y"}
+	if hashConfig(base) == hashConfig(changed) {
+		t.Fatal("env keys must change the config hash")
+	}
+}

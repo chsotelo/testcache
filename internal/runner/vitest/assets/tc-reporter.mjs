@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -19,7 +20,41 @@ function cleanModuleFile(raw) {
   if (!path.isAbsolute(p)) return null;
   // A Vite virtual module ("\0virtual:x"), which Vitest 3 reports under the project root.
   if (p.includes('\0') || p.includes('__x00__')) return null;
-  return realpathSafe(p);
+  return moduleRealpath(p);
+}
+
+// The test files of a suite import mostly the same modules, and this process sees all of them:
+// each module's symlinks are resolved once for the run, not once per test file.
+const moduleRealpaths = new Map();
+function moduleRealpath(p) {
+  let real = moduleRealpaths.get(p);
+  if (real === undefined) {
+    real = realpathSafe(p);
+    moduleRealpaths.set(p, real);
+  }
+  return real;
+}
+
+const NODE_MODULES_SEGMENT = `${path.sep}node_modules${path.sep}`;
+
+// workerRecordedCoverage reports whether the worker that ran a test file wrote its V8 coverage
+// record (coverage-setup.mjs names the file and puts hasCoverage near its start). The static
+// import graph is only what tc falls back to when it did not.
+function workerRecordedCoverage(projectName, testPath) {
+  const covDir = process.env.TESTCACHE_COVERAGE_DIR;
+  if (!covDir) return false;
+  const name = crypto.createHash('sha256').update(`${projectName}\0${testPath}`).digest('hex').slice(0, 24);
+  let fd;
+  try {
+    fd = fs.openSync(path.join(covDir, `${name}.json`), 'r');
+    const head = Buffer.alloc(8192);
+    const read = fs.readSync(fd, head, 0, head.length, 0);
+    return head.toString('utf8', 0, read).includes('"hasCoverage":true');
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
 }
 
 function collectTestCounts(node, counts) {
@@ -66,11 +101,13 @@ function collectStaticImports(testModule, repoRoot, runtimeDir) {
   const queue = [rootMod];
   const deps = new Set();
 
-  while (queue.length > 0) {
-    const mod = queue.shift();
+  for (let next = 0; next < queue.length; next++) {
+    const mod = queue[next];
     if (!mod || visited.has(mod)) continue;
     visited.add(mod);
-    const f = cleanModuleFile(mod.file || mod.id);
+    const raw = mod.file || mod.id;
+    // An installed package is never a dependency; its imports are still followed.
+    const f = raw && raw.includes(NODE_MODULES_SEGMENT) ? null : cleanModuleFile(raw);
     if (
       f &&
       f !== testPath &&
@@ -101,25 +138,7 @@ function collectMainInputs(vitest, runtimeDir) {
   const configLoad = globalThis[Symbol.for('testcache.configLoad')];
   if (!configLoad) return undefined;
   const ownSetup = process.env.TESTCACHE_SETUP_FILE ? realpathSafe(process.env.TESTCACHE_SETUP_FILE) : '';
-  const raw = [...configLoad.dependencies];
-  const configs = [vitest.config, ...toList(vitest.projects).map((project) => project.config)];
-  for (const config of configs) {
-    raw.push(...toList(config?.globalSetup), ...toList(config?.setupFiles));
-  }
-  const mainGraph = vitest.vite?.environments?.__vitest__?.moduleGraph;
-  for (const mod of mainGraph?.idToModuleMap?.values() || []) {
-    raw.push(mod.file || mod.id);
-  }
-  // Vitest 3 runs globalSetup files (and what they import) through vite-node in this process.
-  // Not the ssr module graph: it also holds every module served to the workers.
-  for (const runner of [vitest.runner, ...toList(vitest.projects).map((project) => project.runner)]) {
-    const cache = runner?.moduleCache;
-    if (cache && typeof cache.keys === 'function') {
-      raw.push(...cache.keys());
-    }
-  }
-  const files = new Set();
-  for (const item of raw) {
+  const keep = (item) => {
     const file = typeof item === 'string' ? cleanModuleFile(item) : null;
     if (
       file &&
@@ -127,52 +146,272 @@ function collectMainInputs(vitest, runtimeDir) {
       !file.includes(`${path.sep}node_modules${path.sep}`) &&
       !(runtimeDir && file.startsWith(runtimeDir + path.sep))
     ) {
-      files.add(file);
+      return file;
     }
+    return null;
+  };
+  // What a named project loads on its own (its config file, its setup and globalSetup files and
+  // what its runner imported for them) is an input of that project only: it is reported under
+  // the project's name. A run filtered with --project resolves only some projects, and keeping
+  // their files out of the shared set keeps the shared set the same for every filter.
+  // Everything else, including the single unnamed project of a suite without projects, is
+  // shared by the whole run, as before projects were cached.
+  const raw = [...configLoad.dependencies];
+  raw.push(...toList(vitest.config?.globalSetup), ...toList(vitest.config?.setupFiles));
+  const mainGraph = vitest.vite?.environments?.__vitest__?.moduleGraph;
+  for (const mod of mainGraph?.idToModuleMap?.values() || []) {
+    raw.push(mod.file || mod.id);
+  }
+  // Vitest 3 runs globalSetup files (and what they import) through vite-node in this process.
+  // Not the ssr module graph: it also holds every module served to the workers.
+  const runnerFiles = (runner) => {
+    const cache = runner?.moduleCache;
+    return cache && typeof cache.keys === 'function' ? Array.from(cache.keys()) : [];
+  };
+  raw.push(...runnerFiles(vitest.runner));
+  const perProject = {};
+  for (const project of toList(vitest.projects)) {
+    const own = [
+      ...toList(project?.config?.globalSetup),
+      ...toList(project?.config?.setupFiles),
+      ...runnerFiles(project?.runner),
+    ];
+    const configFile = project?.vite?.config?.configFile;
+    const name = projectLabel(project?.config);
+    if (!name) {
+      raw.push(...own);
+      if (typeof configFile === 'string') raw.push(configFile);
+      continue;
+    }
+    if (typeof configFile === 'string') own.push(configFile);
+    const kept = new Set();
+    for (const item of own) {
+      const file = keep(item);
+      if (file) kept.add(file);
+    }
+    perProject[name] = kept;
+  }
+  const files = new Set();
+  for (const item of raw) {
+    const file = keep(item);
+    if (file) files.add(file);
+  }
+  // A file the whole run already depends on needs no second mention under a project.
+  for (const name of Object.keys(perProject)) {
+    perProject[name] = Array.from(perProject[name]).filter((file) => !files.has(file)).sort();
   }
   const envDir = vitest.vite?.config?.envDir;
   return {
     files: Array.from(files).sort(),
     envDir: typeof envDir === 'string' ? envDir : '',
     envKeys: configLoad.envKeys,
+    perProject,
   };
 }
 
-// tc attributes results per test file, which needs one fresh module registry per file and a
-// fixed order: a config that gives that up cannot be cached.
+// One cache entry stands for one (project, test file). A project tc cannot represent is
+// reported with a reason and run uncached; the other projects of the same run stay cacheable.
+// A reason with no project name means nothing from the run can be told apart.
+function projectRefusal(config) {
+  if (!config) {
+    return 'vitest project config could not be read';
+  }
+  if (config.browser?.enabled) {
+    return 'vitest browser mode is not supported';
+  }
+  if (config.fsModuleCache === true || config.experimental?.fsModuleCache === true) {
+    return 'vitest fsModuleCache is on (modules served from it are never seen by tc)';
+  }
+  const pool = typeof config.pool === 'string' ? config.pool : '';
+  if (pool.startsWith('vm')) {
+    return `vitest config uses a vm pool (${pool})`;
+  }
+  if (config.isolate === false || config.poolOptions?.[pool]?.isolate === false) {
+    return 'vitest config disables isolation (isolate: false)';
+  }
+  const shuffle = config.sequence?.shuffle;
+  if (shuffle === true || shuffle?.files || shuffle?.tests) {
+    return 'vitest config shuffles the test order (sequence.shuffle)';
+  }
+  return '';
+}
+
+function relativeToRoot(root, file) {
+  const text = String(file);
+  if (!root || !text.startsWith(root)) return text;
+  return text.slice(root.length).replace(/^[/\\]/, '');
+}
+
+// The seed only orders tests when the project shuffles, and a project that shuffles is never
+// cached. Vitest 5 gives every project a fresh seed on each run as soon as one project
+// shuffles: hashing it made every other project of that suite miss on every run.
+function hashedSequence(sequence) {
+  if (!sequence || typeof sequence !== 'object') return null;
+  return {
+    sequencer: sequence.sequencer ?? null,
+    shuffle: sequence.shuffle ?? null,
+    seed: sequence.shuffle ? (sequence.seed ?? null) : null,
+    hooks: sequence.hooks ?? null,
+    setupFiles: sequence.setupFiles ?? null,
+  };
+}
+
+// declaredEnv keeps the test.env entries the config sets itself. A config that spreads the
+// process environment into test.env (`env: loadEnv('', cwd, '')`) also copies every variable
+// tc sets for this one run, such as the path of its per-run setup file, and the hash would
+// change on every run. A variable that equals the process's own value is inherited, not
+// declared: tc already tracks it as an env input of the config load and of each test file.
+function declaredEnv(env) {
+  if (!env || typeof env !== 'object') return null;
+  const out = {};
+  for (const key of Object.keys(env).sort()) {
+    if (process.env[key] !== undefined && String(env[key]) === process.env[key]) continue;
+    out[key] = env[key];
+  }
+  return out;
+}
+
+function projectLabel(config) {
+  const name = config?.name;
+  if (typeof name === 'string') return name;
+  if (name && typeof name === 'object' && typeof name.label === 'string') return name.label;
+  return '';
+}
+
+// What wrapper.config.mjs recorded while Vitest resolved each project, plus the projects the
+// reporter can see itself. A project whose config threw never appears in either list.
+function resolvedProjectRecords(vitest) {
+  const seen = globalThis[Symbol.for('testcache.resolvedProjects')];
+  if (Array.isArray(seen) && seen.length > 0) return seen;
+  return toList(vitest?.projects).map((project) => ({
+    name: projectLabel(project?.config),
+    root: typeof project?.config?.root === 'string' ? project.config.root : '',
+    configFile: typeof project?.vite?.config?.configFile === 'string' ? project.vite.config.configFile : '',
+    unreadable: !project?.config,
+    browser: Boolean(project?.config?.browser?.enabled),
+  }));
+}
+
+// dedupeProjectRecords keeps one record per name. configureVitest and the project list can
+// both describe the same project, and two records of one name would look like a collision.
+function dedupeProjectRecords(records) {
+  const seen = new Set();
+  const out = [];
+  for (const record of records) {
+    const key = record.name || '';
+    if (key && seen.has(key)) continue;
+    if (key) seen.add(key);
+    out.push(record);
+  }
+  return out;
+}
+
+function configByProjectName(vitest) {
+  const byName = new Map();
+  for (const project of toList(vitest?.projects)) {
+    const name = projectLabel(project?.config);
+    if (name && project?.config) byName.set(name, project.config);
+  }
+  return byName;
+}
+
+// collectProjectReports describes every project of the run: its resolved config, hashed by
+// Go into that project's cache key, and the reason it cannot be cached when there is one.
+function collectProjectReports(vitest) {
+  const byName = configByProjectName(vitest);
+  const records = dedupeProjectRecords(resolvedProjectRecords(vitest));
+  const names = new Map();
+  for (const record of records) {
+    names.set(record.name, (names.get(record.name) || 0) + 1);
+  }
+  const unnamed = records.filter((record) => !record.name).length;
+  // The root project of a config that only declares projects runs no file. It is the one
+  // unnamed record when every declared project has a name; two unnamed records are projects
+  // tc cannot tell apart, and those stay in the report.
+  const dropRoot = unnamed === 1;
+  return records.filter((record) => record.name || !dropRoot).map((record) => {
+    const config = byName.get(record.name);
+    const report = {
+      name: record.name,
+      root: record.root || '',
+      configFile: record.configFile || '',
+      browser: Boolean(record.browser),
+    };
+    if (record.unreadable || !config) {
+      report.reason = 'vitest project config could not be read';
+      return report;
+    }
+    if (!record.name || names.get(record.name) > 1) {
+      report.reason = 'vitest project has no unique name (two unnamed projects cannot be told apart)';
+      return report;
+    }
+    const refusal = projectRefusal(config);
+    if (refusal) {
+      report.reason = refusal;
+      return report;
+    }
+    const ownSetup = process.env.TESTCACHE_SETUP_FILE || '';
+    // Only fields a project sets itself. Resolved defaults (pool, maxWorkers, the full
+    // include list, snapshot paths) differ between runs and between machines, and hashing
+    // them would throw away a result that plain Vitest would still report.
+    report.config = {
+      name: record.name,
+      // root and dir are absolute and differ per checkout. The files they point at are hashed
+      // on their own, so the key keeps only whether the project set them.
+      root: config.root ? 'set' : '',
+      dir: config.dir ? 'set' : '',
+      environment: config.environment || '',
+      // tc prepends its own setup file so the hooks load. It is not part of the project's config.
+      // Paths are relative to the project root: the absolute form differs per checkout.
+      setupFiles: toList(config.setupFiles).map((file) => relativeToRoot(config.root, file)).filter((file) => file && file !== ownSetup).sort(),
+      globalSetup: toList(config.globalSetup).map((file) => relativeToRoot(config.root, file)).filter(Boolean).sort(),
+      include: toList(config.include).map(String).sort(),
+      exclude: toList(config.exclude).map(String).sort(),
+      includeSource: toList(config.includeSource).map(String).sort(),
+      alias: config.alias ?? null,
+      define: config.defines ?? config.define ?? null,
+      env: declaredEnv(config.env),
+      testTimeout: config.testTimeout ?? null,
+      hookTimeout: config.hookTimeout ?? null,
+      globals: Boolean(config.globals),
+      isolate: config.isolate !== false,
+      deps: config.deps?.inline ?? null,
+      pool: typeof config.pool === 'string' ? config.pool : '',
+      // sequence.shuffle (and the seed with it) changes a result. The worker counts do not, so
+      // they stay out of the hash.
+      sequence: hashedSequence(config.sequence),
+    };
+    return report;
+  });
+}
+
+// findUncacheableConfig refuses the whole run only when no project can be told apart from
+// another. One uncacheable project is reported on its own entry and the rest stay cached.
 function findUncacheableConfig(vitest) {
-  const projects = toList(vitest?.projects);
-  // One cache entry stands for one test file. With test.projects the same file can run in
-  // several projects with different results, and each project has its own config, so a pass
-  // in one of them says nothing about the others. Vitest 5 hands the root setupFiles (and
-  // with them tc's hooks) to inline projects, so "the hooks did not load" no longer covers it.
-  const declared = vitest?.config?.projects ?? vitest?.config?.workspace;
-  const hasDeclaredProjects = Array.isArray(declared) ? declared.length > 0 : Boolean(declared);
-  if (hasDeclaredProjects || projects.length > 1 || projects.some((project) => project?.config?.name)) {
-    return 'vitest config uses test.projects (not supported: results are per project, not per file)';
+  const declared = globalThis[Symbol.for('testcache.declaredProjects')];
+  const declaredProjects = declared?.projects ?? vitest?.config?.projects;
+  const declaredWorkspace = declared?.workspace ?? vitest?.config?.workspace;
+  const hasDeclared =
+    (Array.isArray(declaredProjects) ? declaredProjects.length > 0 : Boolean(declaredProjects)) ||
+    (Array.isArray(declaredWorkspace) ? declaredWorkspace.length > 0 : Boolean(declaredWorkspace));
+  const projects = collectProjectReports(vitest);
+  if (hasDeclared && projects.length === 0) {
+    return 'vitest config uses projects but none could be resolved';
   }
-  const configs = [vitest?.config, ...projects.map((project) => project.config)];
-  for (const config of configs) {
-    if (config?.browser?.enabled) {
-      return 'vitest browser mode is not supported';
-    }
-    if (config?.fsModuleCache === true || config?.experimental?.fsModuleCache === true) {
-      return 'vitest fsModuleCache is on (modules served from it are never seen by tc)';
-    }
+  const unnamed = projects.filter((project) => !project.name);
+  if (unnamed.length > 1) {
+    return 'vitest config has several unnamed projects (results cannot be told apart)';
   }
-  for (const config of configs) {
-    if (!config) continue;
-    const pool = typeof config.pool === 'string' ? config.pool : '';
-    if (pool.startsWith('vm')) {
-      return `vitest config uses a vm pool (${pool})`;
+  if (!hasDeclared) {
+    // No projects: the root config is the one that runs every file, and collectProjectReports
+    // drops it as "the root of a projects config". Check it directly, as before projects.
+    const configs = [vitest?.config, ...toList(vitest?.projects).map((project) => project?.config)];
+    for (const config of configs) {
+      if (!config) continue;
+      const refusal = projectRefusal(config);
+      if (refusal) return refusal;
     }
-    if (config.isolate === false || config.poolOptions?.[pool]?.isolate === false) {
-      return 'vitest config disables isolation (isolate: false)';
-    }
-    const shuffle = config.sequence?.shuffle;
-    if (shuffle === true || shuffle?.files || shuffle?.tests) {
-      return 'vitest config shuffles the test order (sequence.shuffle)';
-    }
+    return projects.map((project) => project.reason).find(Boolean) || '';
   }
   return '';
 }
@@ -204,6 +443,7 @@ export default class TestCacheReporter {
 
   onTestModuleEnd(testModule) {
     const filePath = realpathSafe(testModule.moduleId);
+    const projectName = typeof testModule.project?.name === 'string' ? testModule.project.name : '';
     const state = typeof testModule.state === 'function' ? testModule.state() : 'unknown';
     const diag = typeof testModule.diagnostic === 'function' ? testModule.diagnostic() : { duration: 0 };
     const counts = { total: 0, passed: 0, failed: 0, skipped: 0, failedTests: [] };
@@ -219,9 +459,14 @@ export default class TestCacheReporter {
       }
     }
 
-    const staticImports = collectStaticImports(testModule, this.repoRoot, this.runtimeDir);
+    // Walking the import graph of every test file in this process, which also serves the
+    // workers' transforms, was the largest cost tc added to a run. It is only needed for a
+    // passing file whose worker could not record coverage.
+    const needsGraph = state === 'passed' && !workerRecordedCoverage(projectName, filePath);
+    const staticImports = needsGraph ? collectStaticImports(testModule, this.repoRoot, this.runtimeDir) : [];
     this.modules.push({
       testPath: filePath,
+      projectName,
       relativeId: testModule.relativeModuleId || path.basename(filePath),
       passed: state === 'passed',
       state,
@@ -244,6 +489,7 @@ export default class TestCacheReporter {
       tmp,
       JSON.stringify({
         modules: this.modules,
+        projects: collectProjectReports(this.vitest),
         importGlobs: readGlobalMap('testcache.importGlobs'),
         moduleFacts: readGlobalMap('testcache.moduleFacts'),
         mainInputs: collectMainInputs(this.vitest, this.runtimeDir),

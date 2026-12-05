@@ -58,6 +58,7 @@ type collectGlobsRequest struct {
 	absTestPath string
 	importers   []string
 	globIndex   *importGlobIndex
+	paths       *realPaths
 }
 
 type appendGlobRequest struct {
@@ -91,7 +92,7 @@ func collectTestGlobs(req collectGlobsRequest) []cache.GlobDep {
 
 	candidates := append([]string{req.absTestPath}, req.importers...)
 	for _, rawImp := range candidates {
-		imp := resolveRealPath(rawImp)
+		imp := req.paths.resolve(rawImp)
 		if _, dup := seenImporters[imp]; dup {
 			continue
 		}

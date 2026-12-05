@@ -66,17 +66,21 @@ type verifyExecRequest struct {
 }
 
 func (r *Runner) runAndCompareVerify(ctx context.Context, req verifyExecRequest) (VerifyReport, int, error) {
-	states, err := r.buildTargetStates(req.env, req.parsed, req.disc.Cacheable)
+	selected := selectedTargets(req.disc, req.parsed)
+	states, err := r.buildTargetStates(req.env, req.parsed, selected.cacheable)
 	if err != nil {
 		return VerifyReport{}, 1, err
 	}
 	for _, st := range states {
-		relRepo := relSlashPath(req.env.proj.RepoRoot, st.absPath)
+		relRepo := pairKey(req.env.proj.RepoRoot, st.project, st.absPath)
+		if st.uncacheable != "" {
+			continue
+		}
 		if _, quarantined := req.env.quarantine.lookupEntry(relRepo); !quarantined {
 			req.env.lookupCachedEntry(st)
 		}
 	}
-	toRun := collectPathsToRun(states, req.disc.ExcludedByTC)
+	toRun := collectPathsToRun(states, selected.excluded)
 	req.env.traceFileCounts(traceCounts{discovered: len(toRun), run: len(toRun), misses: states})
 	proc, err := runVitestProcess(ctx, missedRunRequest{
 		env: req.env, parsed: req.parsed, toRun: toRun, misses: states, opts: req.opts,
@@ -119,15 +123,19 @@ func compareVerifyReport(req verifyCompareRequest) (VerifyReport, error) {
 	if err := json.Unmarshal(data, &payload); err != nil {
 		return VerifyReport{}, fmt.Errorf("parse vitest report: %w", err)
 	}
-	byPath := make(map[string]*targetState, len(req.states))
+	req.env.adoptReportedProjects(payload.Projects)
+	byPair := make(map[string]*targetState, len(req.states))
 	for _, st := range req.states {
-		byPath[st.absPath] = st
+		byPair[st.project.name+"\x00"+st.absPath] = st
 	}
 	var rep VerifyReport
 	for _, mod := range payload.Modules {
 		rep.CheckedFiles++
 		absMod := resolveRealPath(mod.TestPath)
-		st, ok := byPath[absMod]
+		st, ok := byPair[mod.ProjectName+"\x00"+absMod]
+		if !ok {
+			st, ok = byPair["\x00"+absMod]
+		}
 		if ok && st.hit != nil && st.hit.Passed {
 			if mod.Passed {
 				rep.AgreeingEntries++
@@ -142,7 +150,12 @@ func compareVerifyReport(req verifyCompareRequest) (VerifyReport, error) {
 			continue
 		}
 		if !mod.Passed {
-			rep.NewFailures = append(rep.NewFailures, relSlashPath(req.env.proj.ProjectRoot, absMod))
+			id, _ := req.env.projects.lookup(mod.ProjectName)
+			if id.name == "" {
+				id.name = mod.ProjectName
+			}
+			rel := printedPath(req.env.proj.ProjectRoot, id, absMod)
+			rep.NewFailures = append(rep.NewFailures, displayPath(rel, mod.ProjectName))
 		}
 	}
 	sort.Strings(rep.StaleFiles)

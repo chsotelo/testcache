@@ -80,7 +80,7 @@ func (r *Runner) executeMissed(ctx context.Context, req missedRunRequest) (misse
 	persistStart := time.Now()
 	saved, err := persistRunResults(persistResultsRequest{
 		env: req.env, parsed: req.parsed, misses: req.misses, covDir: proc.covDir, reportPath: proc.reportPath,
-		wallMs: proc.wallMs, runCount: len(req.toRun), window: window, stdout: req.opts.Stdout, stderr: req.opts.Stderr,
+		wallMs: proc.wallMs, runCount: len(req.misses), window: window, stdout: req.opts.Stdout, stderr: req.opts.Stderr,
 	})
 	if err != nil {
 		fmt.Fprintf(req.opts.Stderr, "tc: warning: failed to save cache entries: %v\n", err)
@@ -154,9 +154,10 @@ func createRunTempDirs(runtimeDir string) (runDir, covDir string, err error) {
 func buildVitestCmd(req vitestCmdRequest) *exec.Cmd {
 	args := []string{"run", "--config", req.rt.wrapperConfig}
 	args = append(args, req.parsed.ForwardFlags...)
-	if !req.parsed.HasMaxWorkers {
-		workers := maxInt(minInt(len(req.toRun), req.env.cfg.MaxWorkers), 1)
-		args = append(args, "--maxWorkers="+strconv.Itoa(workers))
+	// Without a cap in testcache.json the worker count is left to Vitest and the project's own
+	// config: a run that misses the cache must not be slower than plain Vitest.
+	if limit := req.env.cfg.MaxWorkers; limit > 0 && !req.parsed.HasMaxWorkers {
+		args = append(args, "--maxWorkers="+strconv.Itoa(maxInt(minInt(len(req.toRun), limit), 1)))
 	}
 	if req.parsed.HasReporter {
 		args = append(args, "--reporter="+req.rt.reporter)

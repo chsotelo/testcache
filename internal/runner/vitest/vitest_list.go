@@ -39,7 +39,7 @@ func computeDiscoveryKey(env *runEnv, parsed ParsedArgs, candidates []string) st
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-func queryVitestFiles(ctx context.Context, env *runEnv, parsed ParsedArgs) ([]string, error) {
+func queryVitestFiles(ctx context.Context, env *runEnv, parsed ParsedArgs) ([]listedFile, error) {
 	args := []string{"list", "--filesOnly", "--json"}
 	if env.proj.BaseConfigFile != "" && parsed.ConfigPath != "" {
 		args = append(args, "--config", env.proj.BaseConfigFile)
@@ -66,10 +66,14 @@ func queryVitestFiles(ctx context.Context, env *runEnv, parsed ParsedArgs) ([]st
 	return parseVitestListJSON(stdout.Bytes())
 }
 
-func parseVitestListJSON(data []byte) ([]string, error) {
-	type listedFile struct {
-		File string `json:"file"`
-	}
+// listedFile is one entry of `vitest list --filesOnly --json`. projectName is empty when the
+// config declares no projects; the same file in two projects is then two entries.
+type listedFile struct {
+	File        string `json:"file"`
+	ProjectName string `json:"projectName"`
+}
+
+func parseVitestListJSON(data []byte) ([]listedFile, error) {
 	trimmed := bytes.TrimSpace(data)
 	if len(trimmed) == 0 {
 		return nil, nil
@@ -82,18 +86,35 @@ func parseVitestListJSON(data []byte) ([]string, error) {
 		}
 	}
 	seen := make(map[string]struct{}, len(items))
-	out := make([]string, 0, len(items))
+	out := make([]listedFile, 0, len(items))
 	for _, it := range items {
 		if it.File == "" {
 			continue
 		}
-		rp := resolveRealPath(it.File)
-		if _, ok := seen[rp]; ok {
+		it.File = resolveRealPath(it.File)
+		key := it.ProjectName + "\x00" + it.File
+		if _, ok := seen[key]; ok {
 			continue
 		}
-		seen[rp] = struct{}{}
-		out = append(out, rp)
+		seen[key] = struct{}{}
+		out = append(out, it)
 	}
-	sort.Strings(out)
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].ProjectName != out[j].ProjectName {
+			return out[i].ProjectName < out[j].ProjectName
+		}
+		return out[i].File < out[j].File
+	})
 	return out, nil
+}
+
+// listDeclaresProjects reports whether the list names projects. A suite without projects
+// omits projectName, and its discovery record stays a flat file list.
+func listDeclaresProjects(items []listedFile) bool {
+	for _, it := range items {
+		if it.ProjectName != "" {
+			return true
+		}
+	}
+	return false
 }

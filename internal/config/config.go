@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sort"
 )
 
@@ -36,11 +35,13 @@ type Config struct {
 	Exclude           []string `json:"exclude"`
 	Env               []string `json:"env"`
 	MaxConcurrentRuns int      `json:"maxConcurrentRuns"`
-	MaxWorkers        int      `json:"maxWorkers"`
-	MaxCacheBytes     int64    `json:"maxCacheBytes"`
-	MaxAgeDays        int      `json:"maxAgeDays"`
-	NormalizeHash     bool     `json:"normalizeHash"`
-	RevalidateRate    float64  `json:"revalidateRate"`
+	// MaxWorkers caps the Vitest workers of a run. Zero leaves the number to Vitest and to the
+	// project's own config, so a run that misses the cache uses what plain Vitest would.
+	MaxWorkers     int     `json:"maxWorkers"`
+	MaxCacheBytes  int64   `json:"maxCacheBytes"`
+	MaxAgeDays     int     `json:"maxAgeDays"`
+	NormalizeHash  bool    `json:"normalizeHash"`
+	RevalidateRate float64 `json:"revalidateRate"`
 	// AlertCommand runs through /bin/sh -c with the run-log line on stdin when a run has anomalies.
 	AlertCommand string `json:"alertCommand"`
 }
@@ -63,24 +64,11 @@ func IsDisabled() bool {
 	return v != "" && v != "0"
 }
 
-// DefaultMaxWorkers returns a sane default Vitest worker cap for this machine.
-func DefaultMaxWorkers() int {
-	n := runtime.NumCPU() / 2
-	if n < 1 {
-		return 1
-	}
-	if n > 4 {
-		return 4
-	}
-	return n
-}
-
 // Load reads and merges config files from user config dir, repo root, and project root.
 // It also returns a deterministic hash of the effective configuration.
 func Load(repoRoot, projectRoot string) (Config, string, error) {
 	cfg := Config{
 		MaxConcurrentRuns: DefaultMaxConcurrentRuns,
-		MaxWorkers:        DefaultMaxWorkers(),
 		MaxCacheBytes:     DefaultMaxCacheBytes,
 		MaxAgeDays:        DefaultMaxAgeDays,
 		NormalizeHash:     DefaultNormalizeHash,
@@ -212,19 +200,18 @@ func dedupSorted(items []string) []string {
 }
 
 func hashConfig(cfg Config) string {
-	// GC bounds do not affect test execution semantics, so exclude them from baseKey.
+	// Only what can change a test result is hashed into baseKey. GC bounds cannot, and neither
+	// can maxWorkers or maxConcurrentRuns: tc only caches isolated test files, whose result does
+	// not depend on how many run at once (the --maxWorkers flag is left out of the key for the
+	// same reason).
 	keyCfg := struct {
-		Exclude           []string `json:"exclude"`
-		Env               []string `json:"env"`
-		MaxConcurrentRuns int      `json:"maxConcurrentRuns"`
-		MaxWorkers        int      `json:"maxWorkers"`
-		NormalizeHash     bool     `json:"normalizeHash"`
+		Exclude       []string `json:"exclude"`
+		Env           []string `json:"env"`
+		NormalizeHash bool     `json:"normalizeHash"`
 	}{
-		Exclude:           cfg.Exclude,
-		Env:               cfg.Env,
-		MaxConcurrentRuns: cfg.MaxConcurrentRuns,
-		MaxWorkers:        cfg.MaxWorkers,
-		NormalizeHash:     cfg.NormalizeHash,
+		Exclude:       cfg.Exclude,
+		Env:           cfg.Env,
+		NormalizeHash: cfg.NormalizeHash,
 	}
 	b, _ := json.Marshal(keyCfg)
 	sum := sha256.Sum256(b)

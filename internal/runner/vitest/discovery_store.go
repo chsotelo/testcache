@@ -27,6 +27,23 @@ func (e *runEnv) absolutizeDiscovery(rec *cache.DiscoveryRecord) *cache.Discover
 	return &out
 }
 
+// discoveryPairs expands a record into one pair per (project, file). A record without
+// project names, the only kind a suite without projects writes, yields one pair per file.
+func discoveryPairs(rec *cache.DiscoveryRecord) []listedFile {
+	if rec == nil {
+		return nil
+	}
+	out := make([]listedFile, 0, len(rec.Files))
+	for i, file := range rec.Files {
+		name := ""
+		if i < len(rec.Projects) {
+			name = rec.Projects[i]
+		}
+		out = append(out, listedFile{File: file, ProjectName: name})
+	}
+	return out
+}
+
 // loadDiscovery returns the record for key with absolute paths in this checkout.
 func (e *runEnv) loadDiscovery(key string) *cache.DiscoveryRecord {
 	return e.absolutizeDiscovery(e.store.LoadDiscovery(key))
@@ -37,15 +54,26 @@ func (e *runEnv) loadLatestDiscovery() *cache.DiscoveryRecord {
 	return e.absolutizeDiscovery(e.store.LoadLatestDiscovery(e.relProjectRoot()))
 }
 
-func (e *runEnv) saveDiscovery(key string, absFiles []string) error {
-	rel := make([]string, 0, len(absFiles))
-	for _, f := range absFiles {
-		rel = append(rel, relSlashPath(e.proj.RepoRoot, f))
+func (e *runEnv) saveDiscovery(key string, items []listedFile) error {
+	rel := make([]string, 0, len(items))
+	var projects []string
+	named := listDeclaresProjects(items)
+	if named {
+		projects = make([]string, 0, len(items))
+	}
+	absFiles := make([]string, 0, len(items))
+	for _, it := range items {
+		rel = append(rel, relSlashPath(e.proj.RepoRoot, it.File))
+		absFiles = append(absFiles, it.File)
+		if named {
+			projects = append(projects, it.ProjectName)
+		}
 	}
 	return e.store.SaveDiscovery(cache.DiscoveryRecord{
 		Key:           key,
 		ProjectRoot:   e.relProjectRoot(),
 		Files:         rel,
+		Projects:      projects,
 		CustomInclude: hasCustomTestInclude(e.proj.ProjectRoot, absFiles),
 		UpdatedAt:     time.Now().UTC(),
 	})

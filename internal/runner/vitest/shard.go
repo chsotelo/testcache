@@ -32,26 +32,41 @@ func parseShard(val string) (shardSpec, bool) {
 	return shardSpec{index: index, count: count}, true
 }
 
-// ownedByShard returns the files of shard s among files, cut the way Vitest's default
+// shardItem is one file as Vitest's sequencer sees it: its path, and the project root the
+// path is relative to. Two projects that share a file are two items.
+type shardItem struct {
+	file     string
+	projRoot string
+	project  string
+}
+
+// ownedByShard returns the files of shard s among items, cut the way Vitest's default
 // sequencer cuts them: sorted by the SHA-1 of their path from the project root, then split
 // into count consecutive ranges. Every shard of a run discovers the same files and applies
 // the same cut, whatever each one has cached, so together they cover each file exactly once
 // and each holds the files it would hold without tc. ok is false when Vitest would refuse
 // the split (more shards than files), which tc then leaves to Vitest.
-func ownedByShard(files []string, projRoot string, s shardSpec, vitestVersion string) (owned []string, ok bool) {
-	if s.count > len(files) {
+func ownedByShard(items []shardItem, s shardSpec, vitestVersion string) (owned []shardItem, ok bool) {
+	if s.count > len(items) {
 		return nil, false
 	}
-	type keyed struct{ file, hash string }
-	all := make([]keyed, 0, len(files))
-	for _, f := range files {
-		sum := sha1.Sum([]byte("/" + relSlashPath(projRoot, f))) //nolint:gosec // see import.
-		all = append(all, keyed{file: f, hash: hex.EncodeToString(sum[:])})
+	type keyed struct {
+		item shardItem
+		hash string
+	}
+	all := make([]keyed, 0, len(items))
+	for _, it := range items {
+		root := it.projRoot
+		if root == "" {
+			root = it.file
+		}
+		sum := sha1.Sum([]byte("/" + relSlashPath(root, it.file))) //nolint:gosec // see import.
+		all = append(all, keyed{item: it, hash: hex.EncodeToString(sum[:])})
 	}
 	sort.Slice(all, func(i, j int) bool { return all[i].hash < all[j].hash })
 	start, end := shardRange(len(all), s, vitestMajor(vitestVersion))
 	for _, k := range all[start:end] {
-		owned = append(owned, k.file)
+		owned = append(owned, k.item)
 	}
 	return owned, true
 }
@@ -80,29 +95,41 @@ func vitestMajor(version string) int {
 	return n
 }
 
-// applyShard keeps the selected files that belong to the shard. Files outside it are neither
-// replayed nor run here: another shard owns them.
-func applyShard(disc DiscoveryResult, projRoot string, s shardSpec, vitestVersion string) DiscoveryResult {
-	all := append(append([]string(nil), disc.Cacheable...), disc.ExcludedByTC...)
-	owned, ok := ownedByShard(all, projRoot, s, vitestVersion)
+// applyShard keeps the selected pairs that belong to the shard. Pairs outside it are neither
+// replayed nor run here: another shard owns them. A project whose root is already known is
+// hashed from that root, which is what Vitest's sequencer hashes.
+func applyShard(disc DiscoveryResult, projRoot string, s shardSpec, vitestVersion string, scope projectScope) DiscoveryResult {
+	all := append(append([]discoveredTarget(nil), disc.Cacheable...), disc.ExcludedByTC...)
+	items := make([]shardItem, len(all))
+	for i, t := range all {
+		items[i] = shardItem{file: t.File, projRoot: shardRoot(projRoot, t.ProjectName, scope), project: t.ProjectName}
+	}
+	owned, ok := ownedByShard(items, s, vitestVersion)
 	if !ok {
 		disc.Cacheable, disc.ExcludedByTC = nil, nil
 		return disc
 	}
 	mine := make(map[string]struct{}, len(owned))
-	for _, f := range owned {
-		mine[f] = struct{}{}
+	for _, it := range owned {
+		mine[it.project+"\x00"+it.file] = struct{}{}
 	}
 	disc.Cacheable = keepOwned(disc.Cacheable, mine)
 	disc.ExcludedByTC = keepOwned(disc.ExcludedByTC, mine)
 	return disc
 }
 
-func keepOwned(files []string, mine map[string]struct{}) []string {
-	var out []string
-	for _, f := range files {
-		if _, ok := mine[f]; ok {
-			out = append(out, f)
+func shardRoot(projRoot, projectName string, scope projectScope) string {
+	if id, ok := scope.lookup(projectName); ok && id.root != "" {
+		return id.root
+	}
+	return projRoot
+}
+
+func keepOwned(targets []discoveredTarget, mine map[string]struct{}) []discoveredTarget {
+	var out []discoveredTarget
+	for _, t := range targets {
+		if _, ok := mine[t.ProjectName+"\x00"+t.File]; ok {
+			out = append(out, t)
 		}
 	}
 	return out

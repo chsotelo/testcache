@@ -21,10 +21,17 @@ type DiscoverRequest struct {
 	AllowNode bool
 }
 
+// discoveredTarget is one (project, file) pair Vitest would run. ProjectName is empty when
+// the config declares no projects, and the pair is then just the file.
+type discoveredTarget struct {
+	File        string
+	ProjectName string
+}
+
 // DiscoveryResult partitions discovered targets by cacheability and exclusion reason.
 type DiscoveryResult struct {
-	Cacheable        []string
-	ExcludedByTC     []string
+	Cacheable        []discoveredTarget
+	ExcludedByTC     []discoveredTarget
 	ExcludedByVitest []string
 	MissingTargets   []string
 	FromCache        bool
@@ -52,16 +59,16 @@ func DiscoverTargets(ctx context.Context, req DiscoverRequest) (DiscoveryResult,
 
 	res := partitionDiscoveredFiles(req, disc)
 	if req.Parsed.Shard.active() {
-		res = applyShard(res, projRoot, req.Parsed.Shard, req.Env.proj.VitestVersion)
+		res = applyShard(res, projRoot, req.Parsed.Shard, req.Env.proj.VitestVersion, req.Env.projects)
 	}
 	return res, nil
 }
 
 type discoveredSet struct {
-	vitestFiles []string
-	candidates  []string
-	fromCache   bool
-	source      string
+	items      []listedFile
+	candidates []string
+	fromCache  bool
+	source     string
 }
 
 func resolveVitestFileList(ctx context.Context, req DiscoverRequest, discKey string, candidates []string) (discoveredSet, error) {
@@ -69,10 +76,10 @@ func resolveVitestFileList(ctx context.Context, req DiscoverRequest, discKey str
 		if req.AllowNode {
 			req.Env.store.TouchDiscovery(discKey)
 		}
-		return discoveredSet{vitestFiles: rec.Files, candidates: candidates, fromCache: true, source: "cache"}, nil
+		return discoveredSet{items: discoveryPairs(rec), candidates: candidates, fromCache: true, source: "cache"}, nil
 	}
 	if !req.AllowNode {
-		return discoveredSet{vitestFiles: fallbackExplainFiles(req.Env, candidates), candidates: candidates, source: "fallback"}, nil
+		return discoveredSet{items: fallbackExplainFiles(req.Env, candidates), candidates: candidates, source: "fallback"}, nil
 	}
 
 	guard, err := lock.Acquire(filepath.Join(req.Env.store.LocksDir(), "discover-"+discKey+".lock"), nil)
@@ -82,7 +89,7 @@ func resolveVitestFileList(ctx context.Context, req DiscoverRequest, discKey str
 	defer guard.Release()
 
 	if rec := req.Env.loadDiscovery(discKey); rec != nil && allFilesExist(rec.Files) {
-		return discoveredSet{vitestFiles: rec.Files, candidates: candidates, fromCache: true, source: "cache"}, nil
+		return discoveredSet{items: discoveryPairs(rec), candidates: candidates, fromCache: true, source: "cache"}, nil
 	}
 
 	files, err := queryVitestFiles(ctx, req.Env, req.Parsed)
@@ -90,37 +97,45 @@ func resolveVitestFileList(ctx context.Context, req DiscoverRequest, discKey str
 		return discoveredSet{}, err
 	}
 	_ = req.Env.saveDiscovery(discKey, files)
-	return discoveredSet{vitestFiles: files, candidates: candidates, source: "vitest list"}, nil
+	return discoveredSet{items: files, candidates: candidates, source: "vitest list"}, nil
 }
 
-func fallbackExplainFiles(env *runEnv, candidates []string) []string {
+func fallbackExplainFiles(env *runEnv, candidates []string) []listedFile {
 	latest := env.loadLatestDiscovery()
 	if latest == nil {
-		return candidates
+		return filesOnly(candidates)
 	}
 	seen := make(map[string]struct{}, len(latest.Files))
-	var out []string
-	for _, f := range latest.Files {
-		if fileExists(f) {
-			seen[f] = struct{}{}
-			out = append(out, f)
+	var out []listedFile
+	for _, it := range discoveryPairs(latest) {
+		if fileExists(it.File) {
+			seen[it.File] = struct{}{}
+			out = append(out, it)
 		}
 	}
 	// Include newly added candidate files not present in the stale discovery snapshot.
 	for _, c := range candidates {
 		if _, ok := seen[c]; !ok {
 			if meta, _ := env.store.LoadTestMeta(relSlashPath(env.proj.RepoRoot, c)); meta == nil {
-				out = append(out, c)
+				out = append(out, listedFile{File: c})
 			}
 		}
 	}
-	sort.Strings(out)
+	sort.Slice(out, func(i, j int) bool { return out[i].File < out[j].File })
+	return out
+}
+
+func filesOnly(paths []string) []listedFile {
+	out := make([]listedFile, len(paths))
+	for i, p := range paths {
+		out[i] = listedFile{File: p}
+	}
 	return out
 }
 
 func partitionDiscoveredFiles(req DiscoverRequest, disc discoveredSet) DiscoveryResult {
 	res := DiscoveryResult{FromCache: disc.fromCache, Source: disc.source}
-	vitestSet := makeSet(disc.vitestFiles)
+	vitestSet := makeSet(filePaths(disc.items))
 	var nonVitest []string
 	for _, c := range disc.candidates {
 		if _, ok := vitestSet[c]; !ok {
@@ -128,35 +143,48 @@ func partitionDiscoveredFiles(req DiscoverRequest, disc discoveredSet) Discovery
 		}
 	}
 
-	var selected []string
+	var selected []listedFile
 	if len(req.Parsed.Positionals) == 0 {
-		selected = disc.vitestFiles
+		selected = disc.items
 		res.ExcludedByVitest = nonVitest
 	} else if direct, ok := tryDirectFiles(req.WorkDir, req.Parsed.Positionals); ok {
+		directSet := makeSet(direct)
+		for _, it := range disc.items {
+			if _, ok := directSet[it.File]; ok {
+				selected = append(selected, it)
+			}
+		}
 		for _, f := range direct {
-			if _, ok := vitestSet[f]; ok {
-				selected = append(selected, f)
-			} else {
+			if _, ok := vitestSet[f]; !ok {
 				res.ExcludedByVitest = append(res.ExcludedByVitest, f)
 			}
 		}
 	} else {
-		selected = filterByPositionals(req.Env.proj.ProjectRoot, req.WorkDir, disc.vitestFiles, req.Parsed.Positionals)
+		selected = filterPairsByPositionals(req.Env.proj.ProjectRoot, req.WorkDir, disc.items, req.Parsed.Positionals)
 		res.ExcludedByVitest = filterByPositionals(req.Env.proj.ProjectRoot, req.WorkDir, nonVitest, req.Parsed.Positionals)
 		if len(selected) == 0 && len(res.ExcludedByVitest) == 0 {
 			res.MissingTargets = findMissingFileArgs(req.WorkDir, req.Parsed.Positionals)
 		}
 	}
 
-	for _, f := range selected {
-		rel := relSlashPath(req.Env.proj.ProjectRoot, f)
+	for _, it := range selected {
+		target := discoveredTarget{File: it.File, ProjectName: it.ProjectName}
+		rel := relSlashPath(req.Env.proj.ProjectRoot, it.File)
 		if config.IsExcluded(req.Env.cfg.Exclude, rel) {
-			res.ExcludedByTC = append(res.ExcludedByTC, f)
+			res.ExcludedByTC = append(res.ExcludedByTC, target)
 		} else {
-			res.Cacheable = append(res.Cacheable, f)
+			res.Cacheable = append(res.Cacheable, target)
 		}
 	}
 	return res
+}
+
+func filePaths(items []listedFile) []string {
+	out := make([]string, len(items))
+	for i, it := range items {
+		out[i] = it.File
+	}
+	return out
 }
 
 func tryDirectFiles(workDir string, positionals []string) ([]string, bool) {
@@ -229,6 +257,17 @@ func discoverCandidateFiles(projRoot string, includeAllJS bool) ([]string, error
 	}
 	sort.Strings(out)
 	return out, nil
+}
+
+func filterPairsByPositionals(projRoot, workDir string, items []listedFile, positionals []string) []listedFile {
+	matched := makeSet(filterByPositionals(projRoot, workDir, filePaths(items), positionals))
+	var out []listedFile
+	for _, it := range items {
+		if _, ok := matched[it.File]; ok {
+			out = append(out, it)
+		}
+	}
+	return out
 }
 
 func filterByPositionals(projRoot, workDir string, allTests, positionals []string) []string {

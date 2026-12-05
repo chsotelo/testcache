@@ -12,11 +12,15 @@ import (
 const latestPrefix = "latest-"
 
 // DiscoveryRecord caches Vitest's effective test file list for a project configuration.
+// Projects, when set, names the Vitest project of the file at the same index: one file that
+// belongs to two projects is listed twice. An empty Projects means the config declares none,
+// and Files alone is the whole list, as records written before projects were cached.
 type DiscoveryRecord struct {
 	FormatVersion string    `json:"formatVersion"`
 	Key           string    `json:"key"`
 	ProjectRoot   string    `json:"projectRoot"`
 	Files         []string  `json:"files"`
+	Projects      []string  `json:"projects,omitempty"`
 	CustomInclude bool      `json:"customInclude,omitempty"`
 	UpdatedAt     time.Time `json:"updatedAt"`
 }

@@ -343,7 +343,12 @@ func writeJSONAtomic(path string, src any) error {
 	return WriteFileAtomic(path, data, 0o644)
 }
 
-// WriteFileAtomic writes data to path atomically via a same-directory temp file, fsync, and rename.
+// WriteFileAtomic writes data to path atomically via a same-directory temp file and a rename.
+//
+// The file is not flushed to disk first. A flush costs milliseconds per file (a full device
+// flush on macOS), and a run that stores thousands of results spent most of its saving time
+// waiting for them. After a power loss a file can be left empty or cut short; it then fails
+// to parse, and every loader treats that as a miss and reports it.
 func WriteFileAtomic(path string, data []byte, perm os.FileMode) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -365,10 +370,6 @@ func WriteFileAtomic(path string, data []byte, perm os.FileMode) error {
 		return err
 	}
 	if err := tmp.Chmod(perm); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
 		return err
 	}

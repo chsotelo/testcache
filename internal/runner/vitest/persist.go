@@ -2,9 +2,12 @@ package vitest
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -24,6 +27,7 @@ type coverageFile struct {
 
 type reportPayload struct {
 	Modules     []reportModule    `json:"modules"`
+	Projects    []reportedProject `json:"projects,omitempty"`
 	ImportGlobs json.RawMessage   `json:"importGlobs,omitempty"`
 	MainInputs  *reportMainInputs `json:"mainInputs,omitempty"`
 	// ModuleFacts maps a module to what its source statically implies (see module_facts.go).
@@ -34,13 +38,15 @@ type reportPayload struct {
 
 // reportMainInputs is what tc-reporter.mjs saw the Vite main process read (absolute paths).
 type reportMainInputs struct {
-	Files   []string `json:"files"`
-	EnvDir  string   `json:"envDir"`
-	EnvKeys []string `json:"envKeys"`
+	Files      []string            `json:"files"`
+	EnvDir     string              `json:"envDir"`
+	EnvKeys    []string            `json:"envKeys"`
+	PerProject map[string][]string `json:"perProject,omitempty"`
 }
 
 type reportModule struct {
 	TestPath      string   `json:"testPath"`
+	ProjectName   string   `json:"projectName,omitempty"`
 	RelativeID    string   `json:"relativeId"`
 	Passed        bool     `json:"passed"`
 	State         string   `json:"state"`
@@ -99,10 +105,6 @@ func persistRunResults(req persistResultsRequest) (int, error) {
 		return 0, fmt.Errorf("parse vitest report: %w", err)
 	}
 
-	byPath := make(map[string]*targetState, len(req.misses))
-	for _, st := range req.misses {
-		byPath[st.absPath] = st
-	}
 	batch := moduleBatch{
 		req:       req,
 		shareMs:   req.wallMs / int64(maxInt(req.runCount, 1)),
@@ -111,17 +113,38 @@ func persistRunResults(req persistResultsRequest) (int, error) {
 		facts:     indexModuleFacts(report.ModuleFacts),
 	}
 	batch.runReason = refreshInputsAfterRun(req, report)
-	if batch.runReason == "" && hasRepeatedModule(report.Modules) {
-		batch.runReason = reasonRepeatedFile
+	// refreshInputsAfterRun re-keys each pair with its resolved project, so the match below
+	// sees the project name the reporter used.
+	byPair := make(map[string]*targetState, len(req.misses))
+	for _, st := range req.misses {
+		byPair[st.project.name+"\x00"+st.absPath] = st
+	}
+	if batch.runReason == "" && hasRepeatedPair(report.Modules) {
+		batch.runReason = reasonRepeatedPair
 	}
 	saved := 0
 
 	for _, mod := range report.Modules {
-		st, ok := byPath[resolveRealPath(mod.TestPath)]
+		abs := resolveRealPath(mod.TestPath)
+		st, ok := byPair[mod.ProjectName+"\x00"+abs]
+		if !ok {
+			st, ok = byPair["\x00"+abs]
+		}
 		if !ok {
 			// A file excluded by testcache.json: it ran, and its pass is never stored.
 			req.env.traceUnstoredPass(mod.Passed)
 			continue
+		}
+		if st.project.name == "" && mod.ProjectName != "" {
+			if id, ok := req.env.projects.lookup(mod.ProjectName); ok {
+				st.project = id
+				if !id.cacheable() {
+					st.uncacheable = id.reason
+				}
+			} else {
+				st.project.name = mod.ProjectName
+			}
+			st.relPath = displayPath(printedPath(req.env.proj.ProjectRoot, st.project, abs), st.project.name)
 		}
 		cached, err := batch.persistModule(st, mod)
 		if err != nil {
@@ -172,9 +195,12 @@ func (b moduleBatch) persistModule(st *targetState, mod reportModule) (bool, err
 	if st.quarantined {
 		return false, nil
 	}
-	if b.runReason != "" {
+	if reason := b.runReason; reason != "" || st.uncacheable != "" {
+		if reason == "" {
+			reason = st.uncacheable
+		}
 		req.env.traceUnstoredPass(true)
-		_ = saveUncacheablePassedMeta(req.env, req.parsed, st, b.runReason)
+		_ = saveUncacheablePassedMeta(req.env, req.parsed, st, reason)
 		return false, nil
 	}
 	cached, err := savePassedModule(saveModuleRequest{
@@ -208,13 +234,15 @@ func handleFailedModule(req persistResultsRequest, st *targetState, mod reportMo
 			fmt.Fprintf(req.stderr, "tc: warning: failed to record quarantine for %s: %v\n", st.relPath, err)
 		}
 	}
-	_ = saveFailedModuleMeta(req.env, req.parsed, st, readUncacheableReason(req.covDir, st.absPath))
+	_ = saveFailedModuleMeta(req.env, req.parsed, st, readUncacheableReason(req.covDir, st.project.name, st.absPath))
 }
 
 func savePassedModule(req saveModuleRequest) (bool, error) {
 	depRes := loadModuleDeps(loadModuleDepsRequest{
+		paths:         req.env.realPaths(),
 		repoRoot:      req.env.proj.RepoRoot,
 		absTestPath:   req.st.absPath,
+		projectName:   req.st.project.name,
 		covDir:        req.covDir,
 		staticImports: req.mod.StaticImports,
 		globIndex:     req.globIndex,
@@ -230,7 +258,7 @@ func savePassedModule(req saveModuleRequest) (bool, error) {
 	depHashes, hashOK := req.env.hashDepPaths(depRes.deps)
 	globHashes, globOK := req.env.hashGlobDeps(depRes.globs)
 	if !hashOK || !globOK {
-		return false, nil
+		return false, saveUncacheablePassedMeta(req.env, req.parsed, req.st, req.env.unreadableInputReason(depRes))
 	}
 	if reason := req.window.rejectModule(req.env, moduleInputs{st: req.st, deps: depHashes, globs: globHashes}); reason != "" {
 		return false, saveUncacheablePassedMeta(req.env, req.parsed, req.st, reason)
@@ -248,10 +276,37 @@ func savePassedModule(req saveModuleRequest) (bool, error) {
 	return err == nil, err
 }
 
+// unreadableInputReason names the input whose content could not be read. Without it the pass
+// was dropped in silence and explain kept answering "first run".
+func (e *runEnv) unreadableInputReason(depRes moduleDepsResult) string {
+	for _, rel := range depRes.deps {
+		abs := filepath.Join(e.proj.RepoRoot, filepath.FromSlash(rel))
+		if _, err := e.hasher.HashDependency(abs); err != nil {
+			return fmt.Sprintf("could not read a file the test depends on: %s (%v)", rel, rootCause(err))
+		}
+	}
+	for _, g := range depRes.globs {
+		if _, err := fingerprint.HashGlob(e.proj.RepoRoot, g, e.hasher); err != nil {
+			return fmt.Sprintf("could not list what import.meta.glob(%q) matches in %s (%v)", g.Glob, g.BaseDir, rootCause(err))
+		}
+	}
+	return "could not read the files the test depends on"
+}
+
+// rootCause is the system's own message ("permission denied"), without the absolute path the
+// wrapping errors repeat.
+func rootCause(err error) error {
+	var pathErr *fs.PathError
+	if errors.As(err, &pathErr) {
+		return pathErr.Err
+	}
+	return err
+}
+
 func saveDepRecord(req saveModuleRequest, depRes moduleDepsResult) error {
 	return req.env.store.SaveDeps(cache.DepRecord{
 		BaseKey:      req.st.baseKey,
-		TestFile:     relSlashPath(req.env.proj.RepoRoot, req.st.absPath),
+		TestFile:     pairKey(req.env.proj.RepoRoot, req.st.project, req.st.absPath),
 		Deps:         depRes.deps,
 		Globs:        depRes.globs,
 		EnvVars:      depRes.envVars,
@@ -319,7 +374,7 @@ func saveFailedModuleMeta(env *runEnv, parsed ParsedArgs, st *targetState, uncac
 
 func buildTestMeta(env *runEnv, parsed ParsedArgs, st *targetState, passed bool) cache.TestFileMeta {
 	return cache.TestFileMeta{
-		TestFile:      relSlashPath(env.proj.RepoRoot, st.absPath),
+		TestFile:      pairKey(env.proj.RepoRoot, st.project, st.absPath),
 		BaseKey:       st.baseKey,
 		Passed:        passed,
 		UpdatedAt:     time.Now().UTC(),

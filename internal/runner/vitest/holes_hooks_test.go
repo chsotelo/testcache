@@ -1,6 +1,7 @@
 package vitest
 
 import (
+	"strings"
 	"testing"
 )
 
@@ -84,45 +85,52 @@ func assertNeverCached(t *testing.T, projDir, target, explainReason string) {
 	assertExplainContains(t, projDir, target, explainReason)
 }
 
-// One cache entry stands for one test file; with test.projects a file has one result per
-// project and each project its own config, so nothing is cached. Vitest 4 does not inject
-// tc's hooks into projects and Vitest 5 does: the outcome must be the same on both.
-func TestVitestProjectsConfigIsNeverCached(t *testing.T) {
+// A named project is cached on its own. The second run replays the one file.
+func TestVitestProjectsConfigIsCachedPerProject(t *testing.T) {
 	projDir := setupFullFixtureCopy(t)
-	writeProjectFile(t, projDir, fileVitestConfig, `import { defineConfig } from 'vitest/config';
-export default defineConfig({
-  test: { projects: [{ test: { name: 'unit', environment: 'node', include: ['tests/a.test.ts'] } }] },
-});
-`)
-	assertNeverCached(t, projDir, targetATest, "test.projects")
+	writeProjectFile(t, projDir, fileVitestConfig, projectsListConfig(`[{ test: { name: 'unit', environment: 'node', include: ['tests/a.test.ts'] } }]`))
+	assertRunsThenHits(t, projDir, targetATest)
+	if out := assertVitestSummary(t, projDir, summaryOneHit, targetATest); !strings.Contains(out, "|unit|") {
+		t.Fatalf("replayed line has no project label:\n%s", out)
+	}
 }
 
-// The same file in two projects, failing in one: the pass of the other project must never be
-// replayed (on Vitest 5 it was, and the second run exited 0).
-func TestVitestFileFailingInOneProjectIsNeverCached(t *testing.T) {
+// The same file in two projects, failing in one: the pass of the other project is cached and
+// the failing one is not. Replaying the pass must not hide the failure.
+func TestVitestFileFailingInOneProjectStaysAFailure(t *testing.T) {
 	projDir := setupFullFixtureCopy(t)
-	writeProjectFile(t, projDir, fileVitestConfig, `import { defineConfig } from 'vitest/config';
-export default defineConfig({
-  test: { projects: [
+	writeProjectFile(t, projDir, fileVitestConfig, projectsListConfig(`[
     { define: { __TC_FLAG__: '"one"' }, test: { name: 'one', environment: 'node', include: ['tests/proj.test.ts'] } },
     { define: { __TC_FLAG__: '"two"' }, test: { name: 'two', environment: 'node', include: ['tests/proj.test.ts'] } },
-  ] },
-});
-`)
+  ]`))
 	writeProjectFile(t, projDir, "tests/proj.test.ts", `import { expect, it } from 'vitest';
 declare const __TC_FLAG__: string;
 it('passes only in project one', () => { expect(__TC_FLAG__).toBe('one'); });
 `)
 	for run := 1; run <= 2; run++ {
-		assertRunOutcome(t, projDir, "tests/proj.test.ts", runExpectation{summarySubstr: summaryOneRun, wantFailure: true})
+		code, out, _ := runVitestFixture(t, projDir, false, "tests/proj.test.ts")
+		if code == 0 {
+			t.Fatalf("run %d exited 0; the failing project was hidden:\n%s", run, out)
+		}
 	}
 }
 
-func TestHasRepeatedModule(t *testing.T) {
-	once := []reportModule{{TestPath: "/p/a.test.ts"}, {TestPath: "/p/b.test.ts"}}
-	twice := append(append([]reportModule(nil), once...), reportModule{TestPath: "/p/a.test.ts"})
-	if hasRepeatedModule(once) || !hasRepeatedModule(twice) {
-		t.Fatalf("want false for distinct files and true for a repeated one")
+// projectsListConfig writes the project list in the syntax the fixture's Vitest accepts.
+func projectsListConfig(list string) string {
+	key := "projects"
+	if strings.HasPrefix(fixtureDirName(), "fixture-vitest3") {
+		key = "workspace"
+	}
+	return `import { defineConfig } from 'vitest/config';
+export default defineConfig({ test: { ` + key + `: ` + list + ` } });
+`
+}
+
+func TestHasRepeatedPair(t *testing.T) {
+	once := []reportModule{{TestPath: "/p/a.test.ts", ProjectName: "one"}, {TestPath: "/p/a.test.ts", ProjectName: "two"}}
+	twice := append(append([]reportModule(nil), once...), reportModule{TestPath: "/p/a.test.ts", ProjectName: "one"})
+	if hasRepeatedPair(once) || !hasRepeatedPair(twice) {
+		t.Fatalf("want false for the same file in two projects and true for one pair twice")
 	}
 }
 

@@ -473,43 +473,88 @@ function createImportGlobPlugin(defaultRoot) {
 // What the project config read from the environment, shared with the loadEnv stand-in below.
 // `quiet` is above zero while Vite's own loadEnv runs: it copies the whole environment, and
 // what counts is what the config then takes from its result.
-const envUse = { keys: new Set(), quiet: 0, trackLoadEnv: null };
+// One state for the whole process: Vitest 5 loads this file again for every project that
+// extends the root config, several at once.
+const envUse = globalThis[Symbol.for(ENV_USE_KEY)] || {
+  keys: new Set(),
+  quiet: 0,
+  trackLoadEnv: null,
+  loads: 0,
+  rawEnv: null,
+};
 globalThis[Symbol.for(ENV_USE_KEY)] = envUse;
 
 function recordEnvKey(key) {
   if (typeof key === 'string' && !key.startsWith('TESTCACHE_') && key !== TC_LABEL_ENV) envUse.keys.add(key);
 }
 
-// Runs fn with process.env wrapped so every key it reads by name is recorded.
+const WRAPPER_NAME = 'wrapper.config.mjs';
+const VITE_PACKAGE_SEGMENT = '/node_modules/vite/';
+
+// True when the read comes from Vite resolving a config on its own: resolveConfig calls
+// loadEnv, which copies the whole environment to pick the VITE_ variables. Vitest 5 resolves
+// its projects at the same time as it loads this file, so those reads pass through the proxy
+// below; counting them put every variable of the machine in the key on some runs and not on
+// others. Vite does the same after the config is loaded on every version, where it was never
+// recorded. A config that calls loadEnv itself is not resolveConfig and is still recorded.
+function readByViteResolvingAConfig() {
+  const prepare = Error.prepareStackTrace;
+  const limit = Error.stackTraceLimit;
+  let sites;
+  try {
+    Error.prepareStackTrace = (_err, callSites) => callSites;
+    Error.stackTraceLimit = 10;
+    sites = new Error().stack;
+  } finally {
+    Error.prepareStackTrace = prepare;
+    Error.stackTraceLimit = limit;
+  }
+  if (!Array.isArray(sites)) return false;
+  const outside = sites.filter((site) => !(site.getFileName() || '').includes(WRAPPER_NAME));
+  const [reader, caller] = outside;
+  const inVite = (site) => (site?.getFileName() || '').includes(VITE_PACKAGE_SEGMENT);
+  return (
+    inVite(reader) && inVite(caller) && reader.getFunctionName() === 'loadEnv' && caller.getFunctionName() === 'resolveConfig'
+  );
+}
+
+// Runs fn with process.env wrapped so every key it reads by name is recorded. Loads that
+// overlap share one proxy, removed when the last of them ends: each installing and removing
+// its own left a stale proxy behind, or took away the one another load still needed.
 async function recordEnvReads(fn) {
-  const rawEnv = process.env;
   const noteKey = (key) => {
-    if (envUse.quiet === 0) recordEnvKey(key);
+    if (envUse.quiet === 0 && !readByViteResolvingAConfig()) recordEnvKey(key);
   };
-  const proxy = new Proxy(rawEnv, {
-    get(target, key) {
-      noteKey(key);
-      return Reflect.get(target, key, target);
-    },
-    has(target, key) {
-      noteKey(key);
-      return Reflect.has(target, key);
-    },
-    // Without this trap, assigning a key that exists (`process.env.X ||= 'a'` when X is
-    // empty) redefines it through the proxy with a bare value descriptor, which process.env
-    // rejects: "'process.env' only accepts a configurable, writable, and enumerable data
-    // descriptor".
-    set(target, key, value) {
-      return Reflect.set(target, key, value);
-    },
-  });
   const setEnv = (value) =>
     Object.defineProperty(process, 'env', { value, configurable: true, writable: true, enumerable: true });
-  setEnv(proxy);
+  if (envUse.loads === 0) {
+    envUse.rawEnv = process.env;
+    setEnv(
+      new Proxy(envUse.rawEnv, {
+        get(target, key) {
+          noteKey(key);
+          return Reflect.get(target, key, target);
+        },
+        has(target, key) {
+          noteKey(key);
+          return Reflect.has(target, key);
+        },
+        // Without this trap, assigning a key that exists (`process.env.X ||= 'a'` when X is
+        // empty) redefines it through the proxy with a bare value descriptor, which
+        // process.env rejects: "'process.env' only accepts a configurable, writable, and
+        // enumerable data descriptor".
+        set(target, key, value) {
+          return Reflect.set(target, key, value);
+        },
+      }),
+    );
+  }
+  envUse.loads++;
   try {
     return await fn();
   } finally {
-    setEnv(rawEnv);
+    envUse.loads--;
+    if (envUse.loads === 0) setEnv(envUse.rawEnv);
   }
 }
 
@@ -694,6 +739,84 @@ if (setupFile) {
   baseTest.setupFiles = [setupFile, ...existingSetup];
 }
 
+// Each Vitest project resolves its own config. tc-reporter.mjs reads this list when the run
+// ends and keys one cache entry per (project, test file). The plugin is registered here, on
+// the root config: Vitest runs a root plugin's configureVitest once for every project,
+// including inline ones. A project plugin would miss them.
+function recordResolvedProjects() {
+  return {
+    name: 'testcache:projects',
+    configureVitest({ project, vitest }) {
+      const list = globalThis[Symbol.for('testcache.resolvedProjects')] || [];
+      const config = project?.config || {};
+      const viteConfig = project?.vite?.config || {};
+      // Vitest 5 copies the root setupFiles into an inline project. Vitest 3 and 4 do not, so
+      // a project worker would run without tc's hooks and the pair could not be cached. The
+      // file is prepended here, once per project, and the transform cache is switched off
+      // there too: a project can turn it back on in its own config.
+      const setupFile = process.env.TESTCACHE_SETUP_FILE;
+      // getRootProject throws while the projects are still being resolved; a project plugin
+      // only ever runs for its own project, never for the root.
+      let rootProject = null;
+      try {
+        rootProject = vitest?.getRootProject?.() ?? null;
+      } catch {
+        rootProject = null;
+      }
+      if (setupFile && config && project !== rootProject) {
+        const own = Array.isArray(config.setupFiles)
+          ? config.setupFiles
+          : config.setupFiles
+            ? [config.setupFiles]
+            : [];
+        if (!own.includes(setupFile)) {
+          config.setupFiles = [setupFile, ...own];
+        }
+        disableModuleCache(config);
+      }
+      list.push({
+        name: typeof config.name === 'string' ? config.name : config.name?.label || '',
+        root: typeof config.root === 'string' ? config.root : '',
+        configFile: typeof viteConfig.configFile === 'string' ? viteConfig.configFile : '',
+        unreadable: false,
+        browser: Boolean(config.browser?.enabled),
+      });
+      globalThis[Symbol.for('testcache.resolvedProjects')] = list;
+      // The root config's own projects are what the reporter refuses when it cannot tell them
+      // apart. Reading them here needs no second config load.
+      if (vitest?.config) {
+        globalThis[Symbol.for('testcache.declaredProjects')] = {
+          projects: vitest.config.projects,
+          workspace: vitest.config.workspace,
+        };
+      }
+    },
+  };
+}
+
+// A root plugin does not reach an inline project unless the project says `extends: true`, and
+// Vitest 3 and 4 do not hand it the root setupFiles either. Each inline project therefore gets
+// tc's plugins and setup file itself. A project given as a path or glob is left alone: its
+// workers run without tc's hooks, so its files are run and never cached.
+function instrumentProject(entry) {
+  if (typeof entry === 'function') {
+    return async (...args) => instrumentProject(await entry(...args));
+  }
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+    return entry;
+  }
+  const inheritsRoot = entry.extends === true;
+  const own = Array.isArray(entry.plugins) ? entry.plugins : entry.plugins ? [entry.plugins] : [];
+  const added = inheritsRoot ? [] : [createImportGlobPlugin(projectRoot), recordResolvedProjects()];
+  return { ...entry, plugins: [...added, ...own] };
+}
+
+for (const key of ['projects', 'workspace']) {
+  if (Array.isArray(baseTest[key])) {
+    baseTest[key] = baseTest[key].map(instrumentProject);
+  }
+}
+
 if (process.env.TESTCACHE_PASS_REPORTER_CLI !== '1') {
   const existingReporters = Array.isArray(baseTest.reporters)
     ? baseTest.reporters
@@ -708,6 +831,6 @@ if (process.env.TESTCACHE_PASS_REPORTER_CLI !== '1') {
 
 export default defineConfig({
   ...base,
-  plugins: [createImportGlobPlugin(projectRoot), ...existingPlugins],
+  plugins: [createImportGlobPlugin(projectRoot), recordResolvedProjects(), ...existingPlugins],
   test: baseTest,
 });

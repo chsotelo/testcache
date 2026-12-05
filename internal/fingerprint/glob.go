@@ -3,7 +3,6 @@ package fingerprint
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -90,7 +89,7 @@ func HashGlob(repoRoot string, g cache.GlobDep, hasher *Hasher) (string, error) 
 	absBase := filepath.Join(repoRoot, filepath.FromSlash(g.BaseDir))
 	info, err := os.Stat(absBase)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+		if isAbsent(err) {
 			return string(hashMissing), nil
 		}
 		return "", fmt.Errorf("stat glob base %s: %w", absBase, err)

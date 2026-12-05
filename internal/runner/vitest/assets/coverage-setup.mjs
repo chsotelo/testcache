@@ -151,18 +151,43 @@ function isExcludedPath(rp, repoRoot, runtimeDir) {
 }
 
 const SELF_FILE = fileURLToPath(import.meta.url);
+const SELF_NAME = path.basename(SELF_FILE);
 const VITE_NODE_DIR = `${path.sep}node_modules${path.sep}vite-node${path.sep}`;
 
 // Vitest 3 loads modules in the worker through vite-node, which checks with existsSync that
 // each imported file exists. That is module loading, tracked through coverage, not a read by
 // the test: without this, every imported module would count as read, executed or not.
+// Vitest 4 and later load modules another way, so only Vitest 3 pays for the check.
+const vitestMajor = Number.parseInt(process.env.TESTCACHE_VITEST_VERSION || '', 10);
+const viteNodeLoadsModules = Number.isNaN(vitestMajor) || vitestMajor < 4;
+
+// The caller is read from the raw call sites, a few frames deep. Asking for `.stack` as text
+// made Vitest format the whole trace through its source maps on every first read of a path,
+// which cost more than everything else these hooks do.
 function calledFromViteNode() {
-  const frames = (new Error().stack || '').split('\n');
-  for (let i = 1; i < frames.length; i++) {
-    if (frames[i].includes(SELF_FILE)) {
+  if (!viteNodeLoadsModules) {
+    return false;
+  }
+  const prepare = Error.prepareStackTrace;
+  const limit = Error.stackTraceLimit;
+  let sites;
+  try {
+    Error.prepareStackTrace = (_err, callSites) => callSites;
+    Error.stackTraceLimit = 8;
+    sites = new Error().stack;
+  } finally {
+    Error.prepareStackTrace = prepare;
+    Error.stackTraceLimit = limit;
+  }
+  if (!Array.isArray(sites)) {
+    return false;
+  }
+  for (const site of sites) {
+    const file = site.getFileName() || '';
+    if (file.includes(SELF_FILE) || file.endsWith(SELF_NAME)) {
       continue;
     }
-    return frames[i].includes(VITE_NODE_DIR);
+    return file.includes(VITE_NODE_DIR);
   }
   return false;
 }
@@ -449,6 +474,92 @@ function installChildProcessHooks() {
   state.cpHooked = true;
 }
 
+const nodeModulesSegment = `${path.sep}node_modules${path.sep}`;
+const threadStreamWorkerSuffix = path.join('node_modules', 'thread-stream', 'lib', 'worker.js');
+
+// installedModulePath returns the real path of a module when it lives in an installed package,
+// and null when it does not or cannot be resolved. A workspace package linked into
+// node_modules resolves to its source directory: that is project code, and tc cannot see what a
+// worker thread imports from it.
+function installedModulePath(spec, resolveFrom) {
+  let file = toPathString(spec);
+  if (!file) {
+    return null;
+  }
+  if (!path.isAbsolute(file)) {
+    if (file.startsWith('.') || !resolveFrom) {
+      return null;
+    }
+    try {
+      file = createRequire(resolveFrom).resolve(file);
+    } catch {
+      return null;
+    }
+  }
+  let real;
+  try {
+    real = state.origFs.realpathSync(file);
+  } catch {
+    return null;
+  }
+  return real.includes(nodeModulesSegment) ? real : null;
+}
+
+// collectTransportTargets gathers every `target` a logger transport was asked to load, at any
+// depth (single target, `targets`, `pipeline`). It returns null when the data is deeper or
+// larger than a transport configuration ever is, so an unusual shape is refused, not guessed.
+function collectTransportTargets(value, out = [], depth = 0, budget = { nodes: 0 }) {
+  if (value === null || typeof value !== 'object') {
+    return out;
+  }
+  if (depth > 8 || ++budget.nodes > 2000) {
+    return null;
+  }
+  for (const [key, item] of Object.entries(value)) {
+    if (key === 'target') {
+      if (typeof item !== 'string') {
+        return null;
+      }
+      out.push(item);
+    } else if (collectTransportTargets(item, out, depth + 1, budget) === null) {
+      return null;
+    }
+  }
+  return out;
+}
+
+// isInstalledLoggerTransport recognizes the one worker thread tc lets a cached test start: the
+// transport thread of thread-stream, the library pino uses to move log writing off the main
+// thread. A worker's imports, file reads and env reads are invisible to tc's hooks, so any
+// other worker makes the file uncacheable. This one is accepted only when everything it loads
+// is an installed package: the worker script itself, the module it is told to import, and every
+// transport target nested in its options. Installed packages are pinned by the lockfile and the
+// install marker, which are part of every cache key. A transport written in the project, a
+// relative target, or a target that cannot be resolved keeps the file uncacheable.
+function isInstalledLoggerTransport(args) {
+  const options = args[1];
+  if (!options || typeof options !== 'object' || options.eval) {
+    return false;
+  }
+  const entry = installedModulePath(args[0], null);
+  if (!entry || !entry.endsWith(path.sep + threadStreamWorkerSuffix)) {
+    return false;
+  }
+  const data = options.workerData;
+  if (!data || typeof data !== 'object' || typeof data.filename !== 'string') {
+    return false;
+  }
+  const loaded = installedModulePath(data.filename, null);
+  if (!loaded) {
+    return false;
+  }
+  const targets = collectTransportTargets(data.workerData);
+  if (targets === null) {
+    return false;
+  }
+  return targets.every((target) => installedModulePath(target, loaded) !== null);
+}
+
 function installWorkerThreadsHooks() {
   if (state.wtHooked) {
     return;
@@ -459,8 +570,10 @@ function installWorkerThreadsHooks() {
   if (typeof OrigWorker === 'function') {
     cjsWt.Worker = new Proxy(OrigWorker, {
       construct(target, args, newTarget) {
-        const desc = args[1]?.eval ? '[eval]' : formatProcessTarget(args[0]);
-        recordUncacheable(`spawned a process: ${desc}`);
+        if (!isInstalledLoggerTransport(args)) {
+          const desc = args[1]?.eval ? '[eval]' : formatProcessTarget(args[0]);
+          recordUncacheable(`spawned a process: ${desc}`);
+        }
         return Reflect.construct(target, args, newTarget);
       },
     });
@@ -767,10 +880,9 @@ function normalizeScriptPath(rawUrl) {
   if (p.includes('\0') || p.includes('__x00__')) {
     return null;
   }
-  p = realpathSafe(p);
-  if (isExcludedPath(p, repoRoot, runtimeDir)) {
-    return null;
-  }
+  // Symlinks are resolved by tc after the run, once per module for the whole suite. Doing it
+  // here made every worker resolve the same thousands of modules again, one system call per
+  // path segment, and that was most of what this file cost.
   return p;
 }
 
@@ -864,7 +976,10 @@ afterAll(async () => {
   const uncacheableReason =
     active && active.uncacheableReasons.length > 0 ? active.uncacheableReasons.join('; ') : '';
 
-  const hash = crypto.createHash('sha256').update(testPath).digest('hex').slice(0, 24);
+  // One file can run in several projects, each with its own reads. The project name keeps
+  // those records apart; a run with no projects hashes the path alone, as before.
+  const projectName = globalThis.__vitest_worker__?.ctx?.projectName || '';
+  const hash = crypto.createHash('sha256').update(`${projectName}\0${testPath}`).digest('hex').slice(0, 24);
   const outPath = path.join(coverageDir, `${hash}.json`);
   const tmpPath = `${outPath}.${process.pid}.tmp`;
   state.origFs.mkdirSync(coverageDir, { recursive: true });
@@ -882,3 +997,4 @@ afterAll(async () => {
   );
   state.origFs.renameSync(tmpPath, outPath);
 });
+

@@ -33,6 +33,7 @@ type resultTally struct {
 	known        bool
 	files        int
 	failedFiles  int
+	skippedFiles int
 	tests        int
 	passedTests  int
 	failedTests  int
@@ -42,7 +43,8 @@ type resultTally struct {
 func (t resultTally) plus(o resultTally) resultTally {
 	return resultTally{
 		known: t.known && o.known, files: t.files + o.files, failedFiles: t.failedFiles + o.failedFiles,
-		tests: t.tests + o.tests, passedTests: t.passedTests + o.passedTests,
+		skippedFiles: t.skippedFiles + o.skippedFiles,
+		tests:        t.tests + o.tests, passedTests: t.passedTests + o.passedTests,
 		failedTests: t.failedTests + o.failedTests, skippedTests: t.skippedTests + o.skippedTests,
 	}
 }
@@ -60,7 +62,11 @@ func tallyRunReport(reportPath string) resultTally {
 	tally := resultTally{known: true}
 	for _, mod := range report.Modules {
 		tally.files++
-		if !mod.Passed {
+		// A file whose tests were all skipped is neither passed nor failed: Vitest counts it
+		// as skipped, and so does the combined total.
+		if mod.State == "skipped" {
+			tally.skippedFiles++
+		} else if !mod.Passed {
 			tally.failedFiles++
 		}
 		tally.tests += mod.TestsTotal
@@ -115,7 +121,10 @@ func printCombinedTotals(w io.Writer, cached, ran resultTally) {
 		return
 	}
 	fmt.Fprintf(w, "\n Test Files  %s [tc total: %d cached + %d run]\n",
-		formatOutcomeCounts(outcomeCounts{failed: total.failedFiles, passed: total.files - total.failedFiles, total: total.files}),
+		formatOutcomeCounts(outcomeCounts{
+			failed: total.failedFiles, passed: total.files - total.failedFiles - total.skippedFiles,
+			skipped: total.skippedFiles, total: total.files,
+		}),
 		cached.files, ran.files)
 	fmt.Fprintf(w, "      Tests  %s [tc total]\n", formatOutcomeCounts(outcomeCounts{
 		failed: total.failedTests, passed: total.passedTests, skipped: total.skippedTests, total: total.tests,
@@ -150,7 +159,14 @@ func formatCachedLine(relPath string, e *cache.Entry) string {
 	if e.FallbackDeps {
 		suffix = " [fallback: static import graph]"
 	}
-	return fmt.Sprintf(" ✓ %s (%d %s) (cached)%s", relPath, e.TestsTotal, unit, suffix)
+	// Vitest prints the project label between the mark and the file. With color it is a
+	// highlighted badge; without color, which is how a replay compares, it is "|name|".
+	label := ""
+	if name, file, ok := strings.Cut(relPath, "] "); ok && strings.HasPrefix(name, "[") {
+		label = " |" + name[1:] + "| "
+		relPath = file
+	}
+	return fmt.Sprintf(" ✓%s %s (%d %s) (cached)%s", label, relPath, e.TestsTotal, unit, suffix)
 }
 
 func printRunSummary(w io.Writer, s runSummary) {

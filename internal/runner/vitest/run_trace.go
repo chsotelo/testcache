@@ -38,7 +38,7 @@ func (e *runEnv) attachTrace(trace *runlog.Trace) {
 func (e *runEnv) traceFileCounts(counts traceCounts) {
 	quarantined, example := 0, ""
 	for _, st := range counts.misses {
-		relRepo := relSlashPath(e.proj.RepoRoot, st.absPath)
+		relRepo := pairKey(e.proj.RepoRoot, st.project, st.absPath)
 		if _, held := e.quarantine.lookupEntry(relRepo); held {
 			quarantined++
 			if example == "" {

@@ -17,6 +17,11 @@ func TestParseArgsVitest5Flags(t *testing.T) {
 	if len(valued.DiscoveryFlags) != 2 || valued.DiscoveryFlags[0] != "-p" || valued.DiscoveryFlags[1] != "unit" {
 		t.Fatalf("-p selects a project, so it is part of discovery: %v", valued.DiscoveryFlags)
 	}
+	for _, flag := range valued.CacheableFlags {
+		if flag == "-p" || strings.HasPrefix(flag, "--project") || flag == "unit" {
+			t.Fatalf("-p selects pairs and must not key the cache: %v", valued.CacheableFlags)
+		}
+	}
 	for _, flag := range []string{"--lastFailed", "--sinceLastRun", "--fsModuleCache", "--browser"} {
 		if parsed := ParseArgs([]string{"run", flag, "chromium"}); !parsed.BypassCache {
 			t.Fatalf("%s must go straight to Vitest", flag)

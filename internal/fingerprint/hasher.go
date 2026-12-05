@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 
 	"github.com/chsotelo/testcache/internal/cache"
 )
@@ -91,10 +92,18 @@ func (h *Hasher) HashDependency(absPath string) (string, error) {
 	return h.hashNormalizedFile(absPath)
 }
 
+// isAbsent reports whether err says nothing exists at a path. ENOTDIR is the same answer as
+// ENOENT: an ancestor of the path is a file, so nothing can be there. TypeScript asks for
+// `<source file>/tsconfig.json` while it walks up from a file, and a test that did so was
+// never stored.
+func isAbsent(err error) bool {
+	return errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)
+}
+
 func resolveNonRegularHash(absPath string) (string, bool, error) {
 	info, err := os.Lstat(absPath)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+		if isAbsent(err) {
 			return string(hashMissing), true, nil
 		}
 		return "", false, fmt.Errorf("lstat %s: %w", absPath, err)
@@ -106,7 +115,7 @@ func resolveNonRegularHash(absPath string) (string, bool, error) {
 	if info.Mode()&os.ModeSymlink != 0 {
 		targetInfo, statErr := os.Stat(absPath)
 		if statErr != nil {
-			if errors.Is(statErr, os.ErrNotExist) {
+			if isAbsent(statErr) {
 				return string(hashMissing), true, nil
 			}
 			return "", false, fmt.Errorf("stat %s: %w", absPath, statErr)
@@ -130,7 +139,7 @@ func (h *Hasher) hashRawFile(absPath string) (string, error) {
 	if h.files == nil {
 		data, err := os.ReadFile(absPath)
 		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
+			if isAbsent(err) {
 				return string(hashMissing), nil
 			}
 			return "", fmt.Errorf("read %s: %w", absPath, err)
@@ -146,7 +155,7 @@ func (h *Hasher) hashRawFile(absPath string) (string, error) {
 	}
 	digest, err := h.files.HashFile(absPath)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+		if isAbsent(err) {
 			return string(hashMissing), nil
 		}
 		return "", err
@@ -173,7 +182,7 @@ func (h *Hasher) hashNormalizedFile(absPath string) (string, error) {
 			return h.computeNormalizedDigest(absPath, data), nil
 		})
 		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
+			if isAbsent(err) {
 				return string(hashMissing), nil
 			}
 			return "", err
@@ -182,7 +191,7 @@ func (h *Hasher) hashNormalizedFile(absPath string) (string, error) {
 	}
 	data, err := os.ReadFile(absPath)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+		if isAbsent(err) {
 			return string(hashMissing), nil
 		}
 		return "", fmt.Errorf("read %s: %w", absPath, err)
@@ -231,7 +240,7 @@ func (h *Hasher) cleanGitBlob(absPath string) (string, bool) {
 func hashDirectory(absPath string) (string, error) {
 	entries, err := os.ReadDir(absPath)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+		if isAbsent(err) {
 			return string(hashMissing), nil
 		}
 		return "", fmt.Errorf("read dir %s: %w", absPath, err)
@@ -268,6 +277,10 @@ type BaseKeyInputs struct {
 	TestFile         string
 	TestFileHash     string
 	Env              []EnvPair
+	// VitestProject names one Vitest project and its resolved config hash. Empty for a suite
+	// that declares no projects, which keeps the key identical to one computed before projects
+	// were cached.
+	VitestProject string
 }
 
 // ComputeBaseKey produces the level-1 SHA-256 key identifying the test file, configs,
@@ -293,6 +306,9 @@ func ComputeBaseKey(in BaseKeyInputs) string {
 	}
 	writeField(h, "testFile", in.TestFile)
 	writeField(h, "testFileHash", in.TestFileHash)
+	if in.VitestProject != "" {
+		writeField(h, "vitestProject", in.VitestProject)
+	}
 
 	envs := append([]EnvPair(nil), in.Env...)
 	sort.Slice(envs, func(i, j int) bool { return envs[i].Key < envs[j].Key })

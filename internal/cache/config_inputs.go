@@ -17,12 +17,30 @@ type ConfigInputs struct {
 	Files         []string `json:"files"`
 	EnvDir        string   `json:"envDir,omitempty"`
 	EnvKeys       []string `json:"envKeys,omitempty"`
+	// Projects are the Vitest projects the last run resolved. The next run keys each
+	// (project, file) pair against them before it starts Vitest.
+	Projects []ConfigProject `json:"projects,omitempty"`
+}
+
+// ConfigProject is one resolved Vitest project: its name, its root relative to the repository,
+// the hash of the config fields that change a result, and why it cannot be cached, if so.
+type ConfigProject struct {
+	Name       string `json:"name"`
+	Root       string `json:"root,omitempty"`
+	ConfigFile string `json:"configFile,omitempty"`
+	ConfigHash string `json:"configHash,omitempty"`
+	Reason     string `json:"reason,omitempty"`
 }
 
 // ConfigInputsKey identifies the record for one project root, config file and Vite mode. Both
 // paths are relative to the repository root, so every checkout of a repository finds it.
-func ConfigInputsKey(projectRoot, configFile, mode string) string {
-	return shortHashHex(projectRoot + "\x00" + configFile + "\x00" + mode)
+// projectName is empty for a suite that declares no projects, which keeps the key identical.
+func ConfigInputsKey(projectRoot, configFile, mode, projectName string) string {
+	id := projectRoot + "\x00" + configFile + "\x00" + mode
+	if projectName != "" {
+		id += "\x00" + projectName
+	}
+	return shortHashHex(id)
 }
 
 // LoadConfigInputs loads the record for key, returning nil if missing, corrupt or outdated.

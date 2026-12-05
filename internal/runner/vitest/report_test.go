@@ -117,3 +117,28 @@ func TestWallSharesAddUpToTheRunTime(t *testing.T) {
 		t.Fatalf("an entry without a share must fall back to its own duration, got %d", got)
 	}
 }
+
+// A file whose tests were all skipped is counted as skipped, the way Vitest counts it, and
+// never as failed: the combined total must not invent a failure the run did not have.
+func TestTallyCountsSkippedFilesApart(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "report.json")
+	report := `{"modules":[
+	 {"testPath":"/p/a.test.ts","passed":true,"state":"passed","testsTotal":1,"testsPassed":1},
+	 {"testPath":"/p/s.test.ts","passed":false,"state":"skipped","testsTotal":4,"testsSkipped":4}]}`
+	if err := os.WriteFile(path, []byte(report), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ran := tallyRunReport(path)
+	if ran.failedFiles != 0 || ran.skippedFiles != 1 {
+		t.Fatalf("want 0 failed and 1 skipped file, got %+v", ran)
+	}
+	var out bytes.Buffer
+	cached := resultTally{known: true, files: 3, tests: 3, passedTests: 3}
+	printCombinedTotals(&out, cached, ran)
+	if !strings.Contains(out.String(), "Test Files  4 passed | 1 skipped (5) [tc total: 3 cached + 2 run]") {
+		t.Fatalf("combined file total:\n%s", out.String())
+	}
+	if strings.Contains(out.String(), "failed") {
+		t.Fatalf("a skipped file was reported as failed:\n%s", out.String())
+	}
+}
