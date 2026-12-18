@@ -2,6 +2,7 @@ package vitest
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"time"
 
@@ -179,4 +180,13 @@ func runLogger(opts runner.RunOptions) *runlog.Logger {
 func (e *runEnv) logPhase(phase runlog.Phase, elapsed time.Duration, detail string) {
 	e.log.With(runlog.ComponentRun).Debug(runlog.EventPhaseTiming,
 		fmt.Sprintf("%s: %dms (%s)", phase, elapsed.Milliseconds(), detail))
+}
+
+// removeRunDir deletes the temporary directory of a Vitest run. A failure leaves it for
+// tc gc, which removes stale run directories.
+func (e *runEnv) removeRunDir(dir string) {
+	if err := os.RemoveAll(dir); err != nil {
+		e.log.With(runlog.ComponentRun).Debug(runlog.EventTempCleanupFailed,
+			"could not remove the run directory", "dir", dir, runlog.AttrError, err)
+	}
 }

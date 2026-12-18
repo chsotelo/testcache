@@ -175,13 +175,8 @@ func parseQuarantineArgs(args []string) (clearTarget string, showHelp bool, errM
 }
 
 func runGC(args []string, workDir string, stdout, stderr io.Writer) int {
-	for _, a := range args {
-		if isHelpFlag(a) {
-			fmt.Fprintln(stdout, "Usage: tc gc")
-			return 0
-		}
-		fmt.Fprintf(stderr, "tc gc: unknown flag %q\n", a)
-		return 2
+	if code, done := rejectArgs(args, "gc", stdout, stderr); done {
+		return code
 	}
 	repoRoot := resolveRepoRoot(workDir)
 	store, err := openStoreForRepo(repoRoot)
@@ -246,13 +241,8 @@ func runClean(args []string, workDir string, stdout, stderr io.Writer) int {
 }
 
 func runStats(args []string, workDir string, stdout, stderr io.Writer) int {
-	for _, a := range args {
-		if isHelpFlag(a) {
-			fmt.Fprintln(stdout, "Usage: tc stats")
-			return 0
-		}
-		fmt.Fprintf(stderr, "tc stats: unknown flag %q\n", a)
-		return 2
+	if code, done := rejectArgs(args, "stats", stdout, stderr); done {
+		return code
 	}
 	store, err := openStoreForRepo(resolveRepoRoot(workDir))
 	if err != nil {
@@ -308,4 +298,18 @@ func formatBytes(n int64) string {
 	default:
 		return fmt.Sprintf("%d B", n)
 	}
+}
+
+// rejectArgs handles the arguments of a subcommand that takes none: help prints its usage
+// and anything else is a usage error. done is false when there were no arguments.
+func rejectArgs(args []string, name string, stdout, stderr io.Writer) (code int, done bool) {
+	if len(args) == 0 {
+		return 0, false
+	}
+	if isHelpFlag(args[0]) {
+		fmt.Fprintln(stdout, "Usage: tc "+name)
+		return 0, true
+	}
+	fmt.Fprintf(stderr, "tc %s: unknown flag %q\n", name, args[0])
+	return exitCodeUsage, true
 }

@@ -122,14 +122,12 @@ func TestShardOwnsWhatVitestWouldRun(t *testing.T) {
 // An edit re-runs only in the shard that owns the edited test; the others replay everything.
 func TestShardRunsShareTheCache(t *testing.T) {
 	projDir, _ := setupFixtureCopy(t)
-	var cold []string
 	for index := 1; index <= 2; index++ {
 		s := shardSpec{index: index, count: 2}
 		code, out, _ := runVitestFixture(t, projDir, false, "--shard="+s.String())
 		if code != 0 || !strings.Contains(out, "tc: shard "+s.String()+": ") || !strings.Contains(out, " 0 cached") {
 			t.Fatalf("cold shard %s: code=%d out:\n%s", s, code, out)
 		}
-		cold = append(cold, out)
 	}
 	if code, out, _ := runVitestFixture(t, projDir, false); code != 0 || !strings.Contains(out, " 0 run") {
 		t.Fatalf("a run without shards must replay what the shards stored: code=%d out:\n%s", code, out)

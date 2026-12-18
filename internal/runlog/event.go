@@ -79,6 +79,7 @@ const (
 	EventStaleEntry          EventCode = "stale_entry"
 	EventQuarantineFailed    EventCode = "quarantine_failed"
 	EventLockReleaseFailed   EventCode = "lock_release_failed"
+	EventTempCleanupFailed   EventCode = "temp_cleanup_failed"
 	EventGCDone              EventCode = "gc_done"
 	EventIdleReposRemoved    EventCode = "idle_repos_removed"
 	EventIdleRepoFailed      EventCode = "idle_repo_remove_failed"

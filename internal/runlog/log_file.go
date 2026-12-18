@@ -104,7 +104,8 @@ func (l Log) AppendLine(line []byte) error {
 	if err != nil {
 		return fmt.Errorf("lock run log: %w", err)
 	}
-	defer guard.Release()
+	// Closing the lock file frees the lock, and the run log has nowhere to report its own error.
+	defer func() { _ = guard.Release() }()
 
 	if info, err := os.Stat(l.livePath()); err == nil && info.Size() > l.MaxBytes {
 		l.rotateFiles()
@@ -144,7 +145,7 @@ func (l Log) ReadRepoHistory(repoID string) ([]Record, error) {
 		}
 		return nil, fmt.Errorf("open run log: %w", err)
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	info, err := f.Stat()
 	if err != nil {
 		return nil, fmt.Errorf("stat run log: %w", err)

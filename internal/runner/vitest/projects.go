@@ -4,7 +4,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -209,12 +208,4 @@ func cliProjectFilters(parsed ParsedArgs) []string {
 		}
 	}
 	return out
-}
-
-// configDirOf is the directory Vitest resolves a project's config file against.
-func configDirOf(root, configFile string) string {
-	if configFile != "" {
-		return filepath.Dir(configFile)
-	}
-	return root
 }

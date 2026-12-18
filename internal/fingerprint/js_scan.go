@@ -86,7 +86,7 @@ func scanShortOperator(src []byte, pos int, prev tokKind) (int, tokKind) {
 	if pos+1 < len(src) {
 		b2 = src[pos+1]
 	}
-	if b == '?' && b2 == '.' && !(pos+2 < len(src) && isASCIIDigit(src[pos+2])) {
+	if b == '?' && b2 == '.' && (pos+2 >= len(src) || !isASCIIDigit(src[pos+2])) {
 		return pos + 2, tokDot
 	}
 	if b == '=' && b2 == '>' {

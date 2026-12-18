@@ -428,6 +428,17 @@ function readGlobalMap(name) {
   return map instanceof Map ? Object.fromEntries(map.entries()) : undefined;
 }
 
+const MAX_ERROR_TEXT = 200;
+
+// describeUnhandledError is the first line of an error Vitest reported outside any test.
+function describeUnhandledError(err) {
+  if (!err) return '';
+  const name = typeof err.name === 'string' && err.name ? err.name : 'Error';
+  const message = typeof err.message === 'string' ? err.message : String(err);
+  const text = `${name}: ${message.split('\n')[0]}`;
+  return text.length > MAX_ERROR_TEXT ? `${text.slice(0, MAX_ERROR_TEXT)}...` : text;
+}
+
 function typecheckOnly(testModule) {
   return testModule.task?.pool === 'typescript' || testModule.task?.meta?.typecheck === true;
 }
@@ -439,6 +450,7 @@ export default class TestCacheReporter {
     this.repoRoot = realpathSafe(process.env.TESTCACHE_REPO_ROOT || process.cwd());
     this.runtimeDir = process.env.TESTCACHE_RUNTIME_DIR ? realpathSafe(process.env.TESTCACHE_RUNTIME_DIR) : '';
     this.reportFile = process.env.TESTCACHE_REPORT_FILE;
+    this.typecheck = new Map();
   }
 
   onInit(vitest) {
@@ -489,15 +501,36 @@ export default class TestCacheReporter {
       failedTests: counts.failedTests,
       logs,
       staticImports,
-      // A *.test-d.ts file is never executed: tsc checks it, reading files tc does not see.
-      ...(typecheckOnly(testModule)
-        ? { uncacheableReason: 'it is a type test: the TypeScript compiler checks it and tc cannot see what that reads' }
-        : {}),
+      // A *.test-d.ts file is never executed: tsc checks it, and tc keys it on tsc's build info.
+      ...(typecheckOnly(testModule) ? { typecheck: true } : {}),
+    });
+    if (typecheckOnly(testModule)) {
+      this.recordTypecheck(testModule.project);
+    }
+  }
+
+  // recordTypecheck keeps how Vitest ran tsc for a project whose type tests ran: tc needs it
+  // to find tsc's build info and to know what a type test's result depends on.
+  recordTypecheck(project) {
+    const name = typeof project?.name === 'string' ? project.name : '';
+    if (this.typecheck.has(name)) return;
+    const config = project?.config || {};
+    const typecheck = config.typecheck || {};
+    const root = realpathSafe(config.root || process.cwd());
+    this.typecheck.set(name, {
+      projectName: name,
+      root,
+      checker: typeof typecheck.checker === 'string' ? typecheck.checker : 'custom',
+      build: typecheck.build === true,
+      ignoreSourceErrors: typecheck.ignoreSourceErrors === true,
+      ...(typecheck.tsconfig ? { tsconfig: realpathSafe(path.resolve(root, typecheck.tsconfig)) } : {}),
+      ...(process.versions.pnp ? { pnp: true } : {}),
     });
   }
 
-  onTestRunEnd() {
+  onTestRunEnd(testModules, unhandledErrors) {
     if (!this.reportFile) return;
+    const errors = Array.isArray(unhandledErrors) ? unhandledErrors : [];
     fs.mkdirSync(path.dirname(this.reportFile), { recursive: true });
     const tmp = `${this.reportFile}.${process.pid}.tmp`;
     fs.writeFileSync(
@@ -510,6 +543,10 @@ export default class TestCacheReporter {
         mainInputs: collectMainInputs(this.vitest, this.runtimeDir),
         uncacheableReason: findUncacheableConfig(this.vitest),
         nodeVersion: process.version,
+        ...(this.typecheck.size > 0 ? { typecheck: [...this.typecheck.values()] } : {}),
+        ...(errors.length > 0
+          ? { unhandledErrors: errors.length, firstUnhandledError: describeUnhandledError(errors[0]) }
+          : {}),
       }),
     );
     fs.renameSync(tmp, this.reportFile);

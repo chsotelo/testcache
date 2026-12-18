@@ -24,10 +24,12 @@ const (
 
 // ProjectInfo describes the resolved Vitest project environment.
 type ProjectInfo struct {
-	ProjectRoot       string
-	RepoRoot          string
-	VitestBin         string
-	VitestVersion     string
+	ProjectRoot   string
+	RepoRoot      string
+	VitestBin     string
+	VitestVersion string
+	// VitestPkgDir is the vitest package, where Vitest has tsc write its build info.
+	VitestPkgDir      string
 	ViteEntry         string
 	VitestConfigEntry string
 	BaseConfigFile    string
@@ -37,6 +39,7 @@ type ProjectInfo struct {
 type toolingResolution struct {
 	vitestBin         string
 	vitestVersion     string
+	vitestPkgDir      string
 	viteEntry         string
 	vitestConfigEntry string
 }
@@ -66,6 +69,7 @@ func InspectProject(workDir string, parsed ParsedArgs) (ProjectInfo, error) {
 		RepoRoot:          repoRoot,
 		VitestBin:         tools.vitestBin,
 		VitestVersion:     tools.vitestVersion,
+		VitestPkgDir:      tools.vitestPkgDir,
 		ViteEntry:         tools.viteEntry,
 		VitestConfigEntry: tools.vitestConfigEntry,
 		BaseConfigFile:    baseCfg,
@@ -95,6 +99,7 @@ func resolveVitestTooling(projRoot, repoRoot string) (toolingResolution, error) 
 	return toolingResolution{
 		vitestBin:         bin,
 		vitestVersion:     version,
+		vitestPkgDir:      vitestPkgDir,
 		viteEntry:         viteEntry,
 		vitestConfigEntry: vitestCfgEntry,
 	}, nil

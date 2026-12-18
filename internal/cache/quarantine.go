@@ -53,7 +53,7 @@ func (s *Store) AddQuarantine(entry QuarantineEntry) error {
 	if err != nil {
 		return fmt.Errorf("lock quarantine: %w", err)
 	}
-	defer guard.Release()
+	defer s.releaseLock(guard, "quarantine")
 
 	entries, err := s.LoadQuarantine()
 	if err != nil {
@@ -69,7 +69,7 @@ func (s *Store) RemoveQuarantine(testFile string) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("lock quarantine: %w", err)
 	}
-	defer guard.Release()
+	defer s.releaseLock(guard, "quarantine")
 
 	entries, err := s.LoadQuarantine()
 	if err != nil {

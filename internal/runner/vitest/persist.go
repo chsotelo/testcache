@@ -37,6 +37,12 @@ type reportPayload struct {
 	ModuleFacts       json.RawMessage `json:"moduleFacts,omitempty"`
 	UncacheableReason string          `json:"uncacheableReason,omitempty"`
 	NodeVersion       string          `json:"nodeVersion,omitempty"`
+	// Typecheck is how Vitest ran tsc, for each project whose type tests ran.
+	Typecheck []reportTypecheck `json:"typecheck,omitempty"`
+	// UnhandledErrors counts the errors Vitest reported outside any test, which fail the run
+	// while every file passes; FirstUnhandledError describes the first.
+	UnhandledErrors     int    `json:"unhandledErrors,omitempty"`
+	FirstUnhandledError string `json:"firstUnhandledError,omitempty"`
 }
 
 // reportMainInputs is what tc-reporter.mjs saw the Vite main process read (absolute paths).
@@ -63,6 +69,8 @@ type reportModule struct {
 	StaticImports []string `json:"staticImports"`
 	// UncacheableReason is set for a module the reporter knows tc cannot follow.
 	UncacheableReason string `json:"uncacheableReason,omitempty"`
+	// Typecheck marks a type test: tsc checked it, nothing ran it.
+	Typecheck bool `json:"typecheck,omitempty"`
 }
 
 type persistResultsRequest struct {
@@ -90,6 +98,7 @@ type saveModuleRequest struct {
 	wallShare int64
 	window    *runWindow
 	stdout    io.Writer
+	typecheck *typecheckRun
 }
 
 type moduleDepsResult struct {
@@ -126,6 +135,12 @@ func persistRunResults(req persistResultsRequest) (int, error) {
 	}
 	if batch.runReason == "" && hasRepeatedPair(report.Modules) {
 		batch.runReason = reasonRepeatedPair
+	}
+	if batch.runReason == "" && report.UnhandledErrors > 0 {
+		batch.runReason = unhandledErrorsReason(report.UnhandledErrors, report.FirstUnhandledError)
+	}
+	if batch.runReason == "" && hasTypecheckPass(report.Modules) {
+		batch.typecheck = prepareTypecheck(req.env, report.Typecheck)
 	}
 	saved := 0
 
@@ -191,6 +206,7 @@ type moduleBatch struct {
 	facts     *moduleFactsIndex
 	// runReason is non-empty when nothing from this run may be cached.
 	runReason string
+	typecheck *typecheckRun
 }
 
 // persistModule stores the result of one test file and reports whether its pass was cached.
@@ -222,6 +238,7 @@ func (b moduleBatch) persistModule(st *targetState, mod reportModule) (bool, err
 		wallShare: b.wallShareOf(mod),
 		window:    req.window,
 		stdout:    req.stdout,
+		typecheck: b.typecheck,
 	})
 	if err != nil {
 		return false, err
@@ -262,16 +279,7 @@ func (e *runEnv) logMetaFailure(st *targetState, err error) {
 }
 
 func savePassedModule(req saveModuleRequest) (bool, error) {
-	depRes := loadModuleDeps(loadModuleDepsRequest{
-		paths:         req.env.realPaths(),
-		repoRoot:      req.env.proj.RepoRoot,
-		absTestPath:   req.st.absPath,
-		projectName:   req.st.project.name,
-		covDir:        req.covDir,
-		staticImports: req.mod.StaticImports,
-		globIndex:     req.globIndex,
-		facts:         req.facts,
-	})
+	depRes := req.moduleDeps()
 	if depRes.uncacheableReason != "" {
 		return false, saveUncacheablePassedMeta(req.env, req.parsed, req.st, depRes.uncacheableReason)
 	}
@@ -300,6 +308,38 @@ func savePassedModule(req saveModuleRequest) (bool, error) {
 		req: req, fullKey: fullKey, depHashes: depHashes, globHashes: globHashes, envPairs: envPairs,
 	})
 	return err == nil, err
+}
+
+// moduleDeps is what a passing file is keyed on: what tsc checked for a type test, what its
+// worker recorded for any other test.
+func (req saveModuleRequest) moduleDeps() moduleDepsResult {
+	if req.mod.Typecheck {
+		return req.typecheck.deps(req.env.proj.RepoRoot, req.st.absPath)
+	}
+	return loadModuleDeps(loadModuleDepsRequest{
+		paths:         req.env.realPaths(),
+		repoRoot:      req.env.proj.RepoRoot,
+		absTestPath:   req.st.absPath,
+		projectName:   req.st.project.name,
+		covDir:        req.covDir,
+		staticImports: req.mod.StaticImports,
+		globIndex:     req.globIndex,
+		facts:         req.facts,
+	})
+}
+
+// unhandledErrorsReason explains a run that nothing is stored from: Vitest failed it on errors
+// no test file owns (an unhandled rejection, a type error outside the type tests), and a
+// replayed pass would hide them.
+func unhandledErrorsReason(n int, first string) string {
+	noun := "an unhandled error"
+	if n > 1 {
+		noun = fmt.Sprintf("%d unhandled errors", n)
+	}
+	if first == "" {
+		return "the run reported " + noun + " outside any test"
+	}
+	return fmt.Sprintf("the run reported %s outside any test (%s)", noun, first)
 }
 
 // unreadableInputReason names the input whose content could not be read. Without it the pass

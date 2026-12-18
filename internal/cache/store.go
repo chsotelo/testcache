@@ -238,7 +238,7 @@ func (s *Store) RecordStats(hits, misses int64, savedMs int64) error {
 	if err != nil {
 		return fmt.Errorf("lock stats: %w", err)
 	}
-	defer guard.Release()
+	defer s.releaseLock(guard, "stats")
 
 	st, err := s.LoadStats()
 	if err != nil {
@@ -385,4 +385,13 @@ func WriteFileAtomic(path string, data []byte, perm os.FileMode) error {
 	}
 	cleanup = false
 	return nil
+}
+
+// releaseLock frees a store lock. Closing the lock file frees it even when Release reports
+// an error, so a failure is only worth a TC_VERBOSE line.
+func (s *Store) releaseLock(g *lock.Guard, name string) {
+	if err := g.Release(); err != nil {
+		s.Log.With(runlog.ComponentCache).Debug(runlog.EventLockReleaseFailed,
+			"could not release the "+name+" lock", runlog.AttrError, err)
+	}
 }

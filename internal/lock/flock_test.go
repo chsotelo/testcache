@@ -56,13 +56,13 @@ func TestAcquireSlot(t *testing.T) {
 	if err != nil {
 		t.Fatalf("slot 1: %v", err)
 	}
-	defer g1.Release()
+	defer func() { _ = g1.Release() }()
 
 	g2, err := AcquireSlot(dir, "vitest", 2, nil)
 	if err != nil {
 		t.Fatalf("slot 2: %v", err)
 	}
-	defer g2.Release()
+	defer func() { _ = g2.Release() }()
 
 	waiting := make(chan struct{})
 	var once sync.Once
@@ -108,7 +108,7 @@ func TestFlockHelperProcess(t *testing.T) {
 	if err != nil {
 		os.Exit(2)
 	}
-	defer g.Release()
+	defer func() { _ = g.Release() }()
 	_, _ = os.Stdout.WriteString("LOCKED\n")
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)

@@ -225,6 +225,9 @@ func diffDepSlice(env *runEnv, label string, oldList, curList []cache.DepHash) [
 }
 
 func displayDepPath(env *runEnv, dep string) string {
+	if rel, raw := fingerprint.SplitRawDep(dep); raw {
+		return displayDepPath(env, rel)
+	}
 	repoRelPath, reads, partial := fingerprint.SplitJSONReads(dep)
 	if partial {
 		return fmt.Sprintf("%s (the %d reads this test makes of it)", displayDepPath(env, repoRelPath), len(reads))
