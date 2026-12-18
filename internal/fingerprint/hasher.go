@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"syscall"
 
 	"github.com/chsotelo/testcache/internal/cache"
@@ -38,6 +39,9 @@ type Hasher struct {
 	files      *cache.FileHashCache
 	normalize  bool
 	verboseLog func(string, ...any)
+
+	jsonMu   sync.Mutex
+	jsonDocs map[string]*jsonNode
 }
 
 // NewHasher constructs a Hasher for repoRoot.

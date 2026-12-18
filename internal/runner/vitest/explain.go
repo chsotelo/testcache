@@ -150,8 +150,7 @@ func diffBaseInputs(env *runEnv, parsed ParsedArgs, st *targetState, meta *cache
 func diffDepsAndEnv(env *runEnv, meta *cache.TestFileMeta) []string {
 	var reasons []string
 	for _, oldDep := range meta.LastPassDeps {
-		abs := filepath.Join(env.proj.RepoRoot, filepath.FromSlash(oldDep.Path))
-		curHash, err := env.hasher.HashDependency(abs)
+		curHash, err := env.hashDep(oldDep.Path)
 		shown := displayDepPath(env, oldDep.Path)
 		if err != nil {
 			reasons = append(reasons, fmt.Sprintf("dependency unreadable: %s", shown))
@@ -223,7 +222,11 @@ func diffDepSlice(env *runEnv, label string, oldList, curList []cache.DepHash) [
 	return reasons
 }
 
-func displayDepPath(env *runEnv, repoRelPath string) string {
+func displayDepPath(env *runEnv, dep string) string {
+	repoRelPath, reads, partial := fingerprint.SplitJSONReads(dep)
+	if partial {
+		return fmt.Sprintf("%s (the %d reads this test makes of it)", displayDepPath(env, repoRelPath), len(reads))
+	}
 	if env.proj.ProjectRoot != "" && env.proj.ProjectRoot != env.proj.RepoRoot {
 		abs := filepath.Join(env.proj.RepoRoot, filepath.FromSlash(repoRelPath))
 		projRel := relSlashPath(env.proj.ProjectRoot, abs)
@@ -266,6 +269,10 @@ func diffEnvSnapshots(oldList, curList []cache.EnvSnapshot) []string {
 }
 
 func formatEnvChange(key, oldDisplay, curDisplay string) string {
+	if prefix, ok := strings.CutPrefix(key, fingerprint.EnvNamesPrefixKey); ok {
+		return "the set of " + prefix + "* environment variables changed (a package the test loads lists them): " +
+			fingerprint.DescribeEnvNamesChange(strings.Trim(oldDisplay, `"`), strings.Trim(curDisplay, `"`))
+	}
 	if key == fingerprint.EnvNamesKey {
 		return "the set of environment variables changed (the test lists process.env): " +
 			fingerprint.DescribeEnvNamesChange(strings.Trim(oldDisplay, `"`), strings.Trim(curDisplay, `"`))

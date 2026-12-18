@@ -86,7 +86,7 @@ func (w *runWindow) rejectFile(env *runEnv, kind inputKind, dep cache.DepHash) s
 	if prev, ok := w.lookupHash(kind, dep.Path); ok && prev != dep.Hash {
 		return fmt.Sprintf("changed during the run: %s", displayDepPath(env, dep.Path))
 	}
-	abs := filepath.Join(env.proj.RepoRoot, filepath.FromSlash(dep.Path))
+	abs := filepath.Join(env.proj.RepoRoot, filepath.FromSlash(depFile(dep.Path)))
 	info, err := os.Stat(abs)
 	if err == nil && !info.ModTime().Before(w.start.Add(-freshInputMargin)) {
 		return fmt.Sprintf("modified during the run or less than %s before it: %s",

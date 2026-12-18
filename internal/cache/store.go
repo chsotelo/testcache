@@ -13,7 +13,7 @@ import (
 	"github.com/chsotelo/testcache/internal/lock"
 )
 
-const FormatVersion = "tc/v11"
+const FormatVersion = "tc/v13"
 
 type storeSubdir string
 

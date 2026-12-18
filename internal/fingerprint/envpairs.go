@@ -16,7 +16,11 @@ const (
 	// (Object.keys(process.env), for...in, a spread). Its value is the sorted list of the
 	// names of every variable: such a test depends on which variables exist, not only on the
 	// values it goes on to read.
-	EnvNamesKey       = "tc:env-names"
+	EnvNamesKey = "tc:env-names"
+	// EnvNamesPrefixKey starts the pseudo key of a listing known to look only at the names
+	// with one prefix, whatever their case: "tc:env-names:DEBUG_" stands for the names of
+	// the DEBUG_* variables. The `debug` package lists the environment that way when it loads.
+	EnvNamesPrefixKey = EnvNamesKey + ":"
 	envNamesSeparator = ","
 	internalEnvPrefix = "TESTCACHE_"
 )
@@ -30,6 +34,12 @@ func TCOwnEnvKeys() []string {
 // ReadEnvNames returns the names of the variables a test started by tc can list, sorted and
 // joined: everything in this process's environment except what tc itself sets.
 func ReadEnvNames() string {
+	return readEnvNames("")
+}
+
+// readEnvNames keeps the names that start with prefix, compared without case.
+func readEnvNames(prefix string) string {
+	prefix = strings.ToUpper(prefix)
 	own := map[string]struct{}{}
 	for _, k := range TCOwnEnvKeys() {
 		own[k] = struct{}{}
@@ -38,6 +48,9 @@ func ReadEnvNames() string {
 	for _, entry := range os.Environ() {
 		name, _, ok := strings.Cut(entry, "=")
 		if _, mine := own[name]; !ok || mine || name == "" || strings.HasPrefix(name, internalEnvPrefix) {
+			continue
+		}
+		if !strings.HasPrefix(strings.ToUpper(name), prefix) {
 			continue
 		}
 		names = append(names, name)
@@ -50,6 +63,9 @@ func ReadEnvNames() string {
 func LookupEnvValue(key string) (string, bool) {
 	if key == EnvNamesKey {
 		return ReadEnvNames(), true
+	}
+	if prefix, ok := strings.CutPrefix(key, EnvNamesPrefixKey); ok {
+		return readEnvNames(prefix), true
 	}
 	return os.LookupEnv(key)
 }

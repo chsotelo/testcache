@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -34,6 +35,23 @@ func ownNodeModules(t *testing.T, projDir string) string {
 	return dir
 }
 
+// writePackages writes files of test-only packages into a node_modules made by
+// ownNodeModules. Each top-level entry there is a link to the shared fixture's package: the
+// link is removed first, so a package the fixture really installs (debug, for one) is
+// replaced in this copy and never written through.
+func writePackages(t *testing.T, modules string, files map[string]string) {
+	t.Helper()
+	for rel := range files {
+		top := filepath.Join(modules, strings.SplitN(rel, "/", 2)[0])
+		if info, err := os.Lstat(top); err == nil && info.Mode()&os.ModeSymlink != 0 {
+			if err := os.Remove(top); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	writeTree(t, modules, files)
+}
+
 func writeTree(t *testing.T, root string, files map[string]string) {
 	t.Helper()
 	for rel, content := range files {
@@ -54,7 +72,7 @@ func setupTransportFixture(t *testing.T) string {
 	t.Helper()
 	projDir := setupFullFixtureCopy(t)
 	modules := ownNodeModules(t, projDir)
-	writeTree(t, modules, map[string]string{
+	writePackages(t, modules, map[string]string{
 		"thread-stream/lib/worker.js": `const { workerData } = require('node:worker_threads');
 const { pathToFileURL } = require('node:url');
 (async () => {
