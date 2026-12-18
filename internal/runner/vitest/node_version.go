@@ -70,7 +70,7 @@ func isNodeShim(resolvedPath string) bool {
 	if err != nil {
 		return false
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	head := make([]byte, 2)
 	n, _ := f.Read(head)
 	return string(head[:n]) == "#!"

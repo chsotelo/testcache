@@ -68,7 +68,7 @@ func (r *Runner) executeMissed(ctx context.Context, req missedRunRequest) (misse
 	window := openRunWindow(req.env, req.misses)
 	proc, err := runVitestProcess(ctx, req)
 	if proc.runDir != "" {
-		defer os.RemoveAll(proc.runDir)
+		defer req.env.removeRunDir(proc.runDir)
 		// Read before anything else: a run that crashed may have said why.
 		ingestScriptEvents(req.env.log, filepath.Join(proc.runDir, scriptEventsFile))
 	}
@@ -112,7 +112,7 @@ func runVitestProcess(ctx context.Context, req missedRunRequest) (vitestProcessR
 		return vitestProcessResult{exitCode: 1}, fmt.Errorf("acquire vitest semaphore: %w", err)
 	}
 	req.env.trace.AddPhase(runlog.PhaseLockWait, time.Since(slotStart))
-	defer semGuard.Release()
+	defer req.env.releaseGuard(semGuard)
 
 	runDir, covDir, err := createRunTempDirs(req.env.store.RuntimeDir())
 	if err != nil {

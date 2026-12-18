@@ -25,9 +25,12 @@ const (
 	// cmdNodePreload prints the Node preload this binary carries; scripts/install.sh installs it.
 	cmdNodePreload cliSubcommand = "node-preload"
 	// cmdAlertExec is internal: the detached helper that runs alertCommand.
-	cmdAlertExec    cliSubcommand = "alert-exec"
-	exitCodeFailure               = 1
-	exitCodeUsage                 = 2
+	cmdAlertExec cliSubcommand = "alert-exec"
+)
+
+const (
+	exitCodeFailure = 1
+	exitCodeUsage   = 2
 )
 
 func main() {

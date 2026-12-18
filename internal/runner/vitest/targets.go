@@ -87,7 +87,7 @@ func resolveVitestFileList(ctx context.Context, req DiscoverRequest, discKey str
 	if err != nil {
 		return discoveredSet{}, fmt.Errorf("acquire discovery lock: %w", err)
 	}
-	defer guard.Release()
+	defer req.Env.releaseGuard(guard)
 
 	if rec := req.Env.loadDiscovery(discKey); rec != nil && allFilesExist(rec.Files) {
 		return discoveredSet{items: discoveryPairs(rec), candidates: candidates, fromCache: true, source: "cache"}, nil
@@ -173,7 +173,7 @@ func partitionDiscoveredFiles(req DiscoverRequest, disc discoveredSet) Discovery
 	}
 
 	for _, it := range selected {
-		target := discoveredTarget{File: it.File, ProjectName: it.ProjectName}
+		target := discoveredTarget(it)
 		rel := relSlashPath(req.Env.proj.ProjectRoot, it.File)
 		if config.IsExcluded(req.Env.cfg.Exclude, rel) {
 			res.ExcludedByTC = append(res.ExcludedByTC, target)

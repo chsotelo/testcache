@@ -156,7 +156,8 @@ type executionPlan struct {
 func (r *Runner) executeAndReport(ctx context.Context, plan executionPlan) (int, error) {
 	hits, misses := plan.hits, plan.misses
 	var guards []*lock.Guard
-	defer releaseAll(guards)
+	// A closure: the guards are taken below, after this defer is set.
+	defer func() { releaseAll(guards) }()
 	if !plan.noCache && len(misses) > 0 {
 		var err error
 		guards, misses, hits, err = r.lockAndRecheck(plan)
@@ -425,6 +426,9 @@ func (e *runEnv) hashDepPaths(relPaths []string) ([]cache.DepHash, bool) {
 
 // hashDep hashes one recorded dependency: a whole file, or the keys a test read of a JSON file.
 func (e *runEnv) hashDep(dep string) (string, error) {
+	if rel, raw := fingerprint.SplitRawDep(dep); raw {
+		return e.hasher.HashFile(filepath.Join(e.proj.RepoRoot, filepath.FromSlash(rel)))
+	}
 	rel, reads, partial := fingerprint.SplitJSONReads(dep)
 	abs := filepath.Join(e.proj.RepoRoot, filepath.FromSlash(rel))
 	if partial {
@@ -435,6 +439,9 @@ func (e *runEnv) hashDep(dep string) (string, error) {
 
 // depFile is the file behind a recorded dependency, relative to the repository root.
 func depFile(dep string) string {
+	if rel, raw := fingerprint.SplitRawDep(dep); raw {
+		return rel
+	}
 	rel, _, _ := fingerprint.SplitJSONReads(dep)
 	return rel
 }
@@ -522,10 +529,10 @@ func releaseAll(guards []*lock.Guard) {
 	}
 }
 
-// releaseGuard frees one key lock, reporting a failure with TC_VERBOSE.
+// releaseGuard frees one lock, reporting a failure with TC_VERBOSE.
 func (e *runEnv) releaseGuard(g *lock.Guard) {
 	if err := g.Release(); err != nil {
-		e.log.With(runlog.ComponentLock).Debug(runlog.EventLockReleaseFailed, "could not release a key lock", runlog.AttrError, err)
+		e.log.With(runlog.ComponentLock).Debug(runlog.EventLockReleaseFailed, "could not release a lock", runlog.AttrError, err)
 	}
 }
 

@@ -87,7 +87,7 @@ func (r *Runner) runAndCompareVerify(ctx context.Context, req verifyExecRequest)
 		env: req.env, parsed: req.parsed, toRun: toRun, misses: states, opts: req.opts,
 	})
 	if proc.runDir != "" {
-		defer os.RemoveAll(proc.runDir)
+		defer req.env.removeRunDir(proc.runDir)
 	}
 	if err != nil {
 		return VerifyReport{}, proc.exitCode, err

@@ -54,14 +54,14 @@ func (s *Store) RunGC(opts GCOptions) (GCResult, error) {
 	if err != nil || !ok {
 		return GCResult{SkippedLocked: !ok && err == nil}, err
 	}
-	defer guard.Release()
+	defer s.releaseLock(guard, "gc")
 
 	res := GCResult{}
 	s.cleanStaleTempFiles(now)
 
 	candidates, fixedBytes := s.collectGCCandidates()
 	var survivors []gcCandidate
-	var totalBytes int64 = fixedBytes
+	totalBytes := fixedBytes
 
 	for _, c := range candidates {
 		if opts.MaxAge > 0 && now.Sub(c.modTime) > opts.MaxAge {
