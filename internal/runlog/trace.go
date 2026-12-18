@@ -1,6 +1,7 @@
 package runlog
 
 import (
+	"maps"
 	"sync"
 	"time"
 )
@@ -16,6 +17,9 @@ type Trace struct {
 func NewTrace(initial Record) *Trace {
 	if initial.Anomalies == nil {
 		initial.Anomalies = []Anomaly{}
+	}
+	if initial.Events == nil {
+		initial.Events = []Event{}
 	}
 	return &Trace{rec: initial}
 }
@@ -101,6 +105,48 @@ func (t *Trace) AddAnomaly(code AnomalyCode, detail string) {
 	t.rec.Anomalies = append(t.rec.Anomalies, Anomaly{Code: code, Detail: detail})
 }
 
+// SetToolchain records what the runner found the project runs on. Empty values keep what
+// is already known.
+func (t *Trace) SetToolchain(tc Environment) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	env := &t.rec.Env
+	for _, f := range []struct {
+		dst *string
+		src string
+	}{
+		{&env.Node, tc.Node}, {&env.Vitest, tc.Vitest}, {&env.PackageManager, tc.PackageManager}, {&env.ConfigFile, tc.ConfigFile},
+	} {
+		if f.src != "" {
+			*f.dst = f.src
+		}
+	}
+}
+
+// AddEvent stores an event; a repeat of an earlier one only raises its count. Past maxEvents
+// distinct events, new ones are counted in EventsDropped.
+func (t *Trace) AddEvent(ev Event) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for i := range t.rec.Events {
+		if t.rec.Events[i].sameKind(ev) {
+			t.rec.Events[i].Count += ev.Count
+			return
+		}
+	}
+	if len(t.rec.Events) >= maxEvents {
+		t.rec.EventsDropped++
+		return
+	}
+	t.rec.Events = append(t.rec.Events, ev)
+}
+
 // SetVitestExit records the exit code of the Vitest process.
 func (t *Trace) SetVitestExit(code int) {
 	if t == nil {
@@ -124,11 +170,16 @@ func (t *Trace) SetSavedMs(savedMs int64) {
 // CopyRecord returns the record as collected so far.
 func (t *Trace) CopyRecord() Record {
 	if t == nil {
-		return Record{Anomalies: []Anomaly{}}
+		return Record{Anomalies: []Anomaly{}, Events: []Event{}}
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	out := t.rec
 	out.Anomalies = append([]Anomaly{}, t.rec.Anomalies...)
+	out.Events = make([]Event, len(t.rec.Events))
+	for i, ev := range t.rec.Events {
+		ev.Attrs = maps.Clone(ev.Attrs)
+		out.Events[i] = ev
+	}
 	return out
 }

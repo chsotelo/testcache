@@ -22,6 +22,21 @@ const INVALID_AST_VAL = Symbol('invalid');
 const JS_TS_EXTS = new Set(['.js', '.jsx', '.mjs', '.cjs', '.ts', '.tsx', '.mts', '.cts']);
 
 const projectRoot = process.env.TESTCACHE_PROJECT_ROOT || process.cwd();
+
+// Reports a problem to tc's run log: one JSON line in the file tc reads when Vitest exits.
+function reportTcEvent(level, code, msg, attrs) {
+  const file = process.env.TESTCACHE_EVENTS_FILE;
+  if (!file) return;
+  try {
+    fs.appendFileSync(file, `${JSON.stringify({ level, component: 'js.config', code, msg, attrs })}\n`);
+  } catch {
+    // The run log is best effort: the run never fails because of it.
+  }
+}
+
+function errorText(err) {
+  return String(err?.message || err);
+}
 const vitestConfigPath = process.env.TESTCACHE_VITEST_CONFIG_ENTRY;
 const vitestConfigEntry = vitestConfigPath ? pathToFileURL(vitestConfigPath).href : 'vitest/config';
 
@@ -32,8 +47,12 @@ if (!viteEntry) {
   try {
     const req = createRequire(vitestConfigPath || `${projectRoot}/package.json`);
     viteEntry = pathToFileURL(req.resolve('vite')).href;
-  } catch {
+  } catch (err) {
     viteEntry = 'vite';
+    reportTcEvent('info', 'vite_unresolved', 'vite could not be resolved from the project; importing it by name', {
+      from: vitestConfigPath || projectRoot,
+      error: errorText(err),
+    });
   }
 }
 
@@ -494,9 +513,14 @@ function createTrackJsonPlugin() {
       try {
         text = JSON.stringify(JSON.parse(source.codePointAt(0) === 0xfeff ? source.slice(1) : source));
         if (JSON.stringify(vm.runInNewContext(`(() => {${body}\n})()`, { JSON })) !== text) {
+          reportTcEvent('warn', 'track_json_skipped', 'a trackJson file is tracked as a whole file: another plugin changes it', { file });
           return null;
         }
-      } catch {
+      } catch (err) {
+        reportTcEvent('warn', 'track_json_skipped', 'a trackJson file is tracked as a whole file: it could not be read as JSON', {
+          file,
+          error: errorText(err),
+        });
         return null;
       }
       return {
@@ -695,7 +719,10 @@ function redirectConfigViteImport() {
       },
     });
     return () => hooks.deregister();
-  } catch {
+  } catch (err) {
+    reportTcEvent('info', 'loader_hooks_unavailable', "the config's vite import could not be redirected; every loadEnv read is recorded", {
+      error: errorText(err),
+    });
     return noop;
   }
 }

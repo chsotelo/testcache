@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/chsotelo/testcache/internal/config"
@@ -25,13 +26,70 @@ type traceCounts struct {
 func (e *runEnv) attachTrace(trace *runlog.Trace) {
 	e.trace = trace
 	trace.SetRepo(e.proj.RepoRoot, e.store.RepoID)
-	if trace == nil {
+	trace.SetToolchain(runlog.Environment{
+		Node:           e.nodeVer,
+		Vitest:         e.proj.VitestVersion,
+		PackageManager: detectPackageManager(e.proj.RepoRoot),
+		ConfigFile:     relConfigFile(e.proj.RepoRoot, e.proj.BaseConfigFile),
+	})
+	repoDir := e.store.RepoDir
+	cacheLog := e.log.With(runlog.ComponentCache)
+	e.store.OnCorrupt = func(path string) {
+		rel := relSlashPath(repoDir, path)
+		cacheLog.Warn(runlog.EventCacheCorrupt, "removed a corrupt cache file", "path", rel)
+		trace.AddAnomaly(runlog.AnomalyInternalError, "corrupt cache file removed: "+rel)
+	}
+}
+
+func relConfigFile(repoRoot, configFile string) string {
+	if configFile == "" {
+		return ""
+	}
+	return relSlashPath(repoRoot, configFile)
+}
+
+// lockfilePackageManagers maps a lockfile to the package manager that writes it, in the
+// order they are checked.
+var lockfilePackageManagers = []struct{ file, manager string }{
+	{"pnpm-lock.yaml", "pnpm"},
+	{"yarn.lock", "yarn"},
+	{"bun.lock", "bun"},
+	{"bun.lockb", "bun"},
+	{"package-lock.json", "npm"},
+	{"npm-shrinkwrap.json", "npm"},
+}
+
+// detectPackageManager names the package manager that started tc ("pnpm/9.1.0" from
+// npm_config_user_agent), or else the one whose lockfile the repository has.
+func detectPackageManager(repoRoot string) string {
+	if agent, _, _ := strings.Cut(os.Getenv("npm_config_user_agent"), " "); agent != "" {
+		return agent
+	}
+	for _, lf := range lockfilePackageManagers {
+		if _, err := os.Stat(filepath.Join(repoRoot, lf.file)); err == nil {
+			return lf.manager
+		}
+	}
+	return ""
+}
+
+// saveFileHashes writes the file hash cache at the end of a run. A failure costs only
+// speed: the next run hashes again.
+func (e *runEnv) saveFileHashes() {
+	if err := e.fileCache.Save(); err != nil {
+		e.log.With(runlog.ComponentCache).Warn(runlog.EventCacheWriteFailed,
+			"could not save the file hash cache", runlog.AttrError, err)
+	}
+}
+
+// traceMissingResults records the files Vitest was given and reported nothing about. The
+// summary on stdout already names them for the user.
+func (e *runEnv) traceMissingResults(missing []string) {
+	if len(missing) == 0 {
 		return
 	}
-	repoDir := e.store.RepoDir
-	e.store.OnCorrupt = func(path string) {
-		trace.AddAnomaly(runlog.AnomalyInternalError, "corrupt cache file removed: "+relSlashPath(repoDir, path))
-	}
+	e.log.With(runlog.ComponentRun).Silent().Warn(runlog.EventMissingResults,
+		"vitest reported no result for some files", "count", len(missing), "example", missing[0])
 }
 
 // traceFileCounts records the file counts and flags files that ran because they are quarantined.

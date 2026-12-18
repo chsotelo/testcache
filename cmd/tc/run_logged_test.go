@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -180,8 +181,19 @@ func TestDisableThroughTheCLIKeepsWatchArgumentsAsTheyAre(t *testing.T) {
 	if rec.TCVersion != version || rec.Cwd != p.dir || rec.RepoRoot != p.dir || rec.RepoID == "" {
 		t.Fatalf("identity fields are wrong: %+v", rec)
 	}
-	if _, err := time.Parse(time.RFC3339, rec.Time); err != nil || !strings.HasSuffix(rec.Time, "Z") {
-		t.Fatalf("time must be UTC RFC 3339, got %q", rec.Time)
+	start, err := time.Parse(runlog.TimeLayout, rec.Time)
+	if err != nil || !strings.HasSuffix(rec.Time, "Z") {
+		t.Fatalf("time must be UTC RFC 3339 with milliseconds, got %q", rec.Time)
+	}
+	end, err := time.Parse(runlog.TimeLayout, rec.EndTime)
+	if err != nil || end.Before(start) {
+		t.Fatalf("end_time must be a time after time, got %q (time %q)", rec.EndTime, rec.Time)
+	}
+	if rec.Env.OS != runtime.GOOS || rec.Env.Arch != runtime.GOARCH || rec.Events == nil {
+		t.Fatalf("env must name the machine and events must be a list: %+v %v", rec.Env, rec.Events)
+	}
+	if rec.SchemaVersion != runlog.SchemaVersion || len(rec.RunID) != 16 {
+		t.Fatalf("schema_version and run_id must be set, got %d and %q", rec.SchemaVersion, rec.RunID)
 	}
 }
 
@@ -307,8 +319,12 @@ func TestAlertFailureIsReportedOnceByTheNextRun(t *testing.T) {
 	runlog.OpenLog(p.cacheDir).SaveAlertFailure(errors.New("alertCommand failed: exit status 1"))
 	succeed := func(context.Context, runner.RunOptions) (int, error) { return 0, nil }
 
-	if code := p.invoke(nil, succeed); code != 0 || !strings.Contains(p.stderr.String(), "tc: alertCommand failed: exit status 1") {
+	if code := p.invoke(nil, succeed); code != 0 || !strings.Contains(p.stderr.String(), "tc: warning: the alertCommand of an earlier run failed: alertCommand failed: exit status 1") {
 		t.Fatalf("the next run reports the failure without failing, code=%d stderr=%q", code, p.stderr.String())
+	}
+	runs, err := runlog.OpenLog(p.cacheDir).ReadAll()
+	if err != nil || len(runs) != 1 || len(runs[0].Record.Events) != 1 || runs[0].Record.Events[0].Code != runlog.EventAlertFailed {
+		t.Fatalf("the failure must be an event of the run that reported it: %+v err=%v", runs, err)
 	}
 	if p.invoke(nil, succeed); p.stderr.Len() != 0 {
 		t.Fatalf("the failure is reported once, got %q again", p.stderr.String())

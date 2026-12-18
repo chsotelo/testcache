@@ -9,7 +9,9 @@ import (
 	"strings"
 
 	"github.com/chsotelo/testcache/internal/cache"
+	"github.com/chsotelo/testcache/internal/config"
 	"github.com/chsotelo/testcache/internal/fingerprint"
+	"github.com/chsotelo/testcache/internal/runlog"
 )
 
 const (
@@ -34,7 +36,7 @@ type ExplainEntry struct {
 func (r *Runner) Explain(ctx context.Context, opts ExplainOptions) ([]ExplainEntry, error) {
 	parsed := ParseArgs(opts.Args)
 	workDir := resolveRealPath(opts.WorkDir)
-	env, err := r.prepareEnv(workDir, parsed, false, os.Stderr)
+	env, err := r.prepareEnv(workDir, parsed, false, runlog.NewLogger(nil, os.Stderr, config.IsVerbose()))
 	if err != nil {
 		return nil, err
 	}

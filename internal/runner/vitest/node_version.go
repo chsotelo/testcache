@@ -105,5 +105,7 @@ func (e *runEnv) rejectNodeMismatch(reported string) string {
 	cache.ForgetNodeVersion(e.baseCacheDir, e.node.binary)
 	reason := fmt.Sprintf("node version mismatch: cache keys assume %s, vitest ran on %s", e.nodeVer, reported)
 	e.trace.AddAnomaly(runlog.AnomalyNodeVersionMismatch, reason)
+	e.log.With(runlog.ComponentRun).Warn(runlog.EventNodeMismatch, "vitest ran on another node than expected; nothing from this run is cached",
+		"expected", e.nodeVer, "actual", reported)
 	return reason
 }

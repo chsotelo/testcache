@@ -11,6 +11,7 @@ import (
 
 	"github.com/chsotelo/testcache/internal/config"
 	"github.com/chsotelo/testcache/internal/lock"
+	"github.com/chsotelo/testcache/internal/runlog"
 )
 
 // DiscoverRequest configures test file discovery for Vitest runs and explain queries.
@@ -96,7 +97,11 @@ func resolveVitestFileList(ctx context.Context, req DiscoverRequest, discKey str
 	if err != nil {
 		return discoveredSet{}, err
 	}
-	_ = req.Env.saveDiscovery(discKey, files)
+	if err := req.Env.saveDiscovery(discKey, files); err != nil {
+		// The next run lists the files again.
+		req.Env.log.With(runlog.ComponentDiscover).Warn(runlog.EventCacheWriteFailed,
+			"could not save the test file list", runlog.AttrError, err)
+	}
 	return discoveredSet{items: files, candidates: candidates, source: "vitest list"}, nil
 }
 
@@ -350,13 +355,6 @@ func makeSet(items []string) map[string]struct{} {
 
 func writeHashField(h interface{ Write([]byte) (int, error) }, tag, val string) {
 	fmt.Fprintf(h, "%s:%d:%s\n", tag, len(val), val)
-}
-
-func firstLine(s string) string {
-	if line, _, ok := strings.Cut(s, "\n"); ok {
-		return strings.TrimSpace(line)
-	}
-	return s
 }
 
 func resolveRealPath(p string) string {

@@ -1,7 +1,34 @@
 // Package runlog keeps the global JSONL log of tc runs and flags the anomalous ones.
 package runlog
 
-import "os"
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"os"
+	"time"
+)
+
+const (
+	// SchemaVersion is the version of the record layout. Lines written before the field
+	// existed have none and follow version 1.
+	SchemaVersion = 3
+	// TimeLayout is RFC 3339 in UTC with milliseconds, so the lines of runs started in the
+	// same second still sort.
+	TimeLayout = "2006-01-02T15:04:05.000Z07:00"
+	runIDBytes = 8
+)
+
+// FormatTime renders t the way every time of a record is written.
+func FormatTime(t time.Time) string {
+	return t.UTC().Format(TimeLayout)
+}
+
+// NewRunID returns a random id that names one run across the log and the alert it raises.
+func NewRunID() string {
+	b := make([]byte, runIDBytes)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
 
 // AnomalyCode names one kind of run that deserves a second look.
 type AnomalyCode string
@@ -21,6 +48,9 @@ const (
 	AnomalyInterrupted AnomalyCode = "interrupted"
 	// AnomalyInternalError marks a failure of tc itself: a panic, I/O error or corrupt cache data.
 	AnomalyInternalError AnomalyCode = "internal_error"
+	// AnomalyDiscoveryFailed marks a run whose test files Vitest could not list: tc ran plain
+	// Vitest instead. It is usually a problem of the project, such as a config that does not load.
+	AnomalyDiscoveryFailed AnomalyCode = "discovery_failed"
 	// AnomalyNodeVersionMismatch marks a run where Vitest ran on another Node than the cache keys assume.
 	AnomalyNodeVersionMismatch AnomalyCode = "node_version_mismatch"
 )
@@ -99,7 +129,11 @@ type PhaseDurations struct {
 
 // Record is one line of runs.jsonl.
 type Record struct {
+	SchemaVersion int    `json:"schema_version"`
+	RunID         string `json:"run_id"`
+	// Time is when the run started and EndTime when it was logged, both FormatTime.
 	Time       string         `json:"time"`
+	EndTime    string         `json:"end_time"`
 	TCVersion  string         `json:"tc_version"`
 	Command    string         `json:"command"`
 	Mode       Mode           `json:"mode"`
@@ -116,6 +150,25 @@ type Record struct {
 	SavedS     float64        `json:"saved_s"`
 	Anomalies  []Anomaly      `json:"anomalies"`
 	Error      string         `json:"error,omitempty"`
+	// Env describes the machine and toolchain, so a failure in a new repository can be
+	// told apart by Node, Vitest or package manager.
+	Env Environment `json:"env"`
+	// Events is the structured log of the run (see Logger), oldest first.
+	Events []Event `json:"events"`
+	// EventsDropped counts the distinct events past the limit a record keeps.
+	EventsDropped int `json:"events_dropped,omitempty"`
+}
+
+// Environment is where a run happened.
+type Environment struct {
+	OS             string `json:"os"`
+	Arch           string `json:"arch"`
+	CI             bool   `json:"ci"`
+	Node           string `json:"node,omitempty"`
+	Vitest         string `json:"vitest,omitempty"`
+	PackageManager string `json:"package_manager,omitempty"`
+	// ConfigFile is the Vitest or Vite config the project uses, relative to the repository.
+	ConfigFile string `json:"config_file,omitempty"`
 }
 
 // ReadInvoker returns who started tc according to TC_INVOKED_BY; unknown values count as direct.

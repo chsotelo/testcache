@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/chsotelo/testcache/internal/lock"
+	"github.com/chsotelo/testcache/internal/runlog"
 )
 
 const FormatVersion = "tc/v13"
@@ -95,6 +96,9 @@ type Store struct {
 	CheckoutID string
 	// OnCorrupt, when set, is told about every unreadable entry or dependency record removed.
 	OnCorrupt func(path string)
+	// Log reports failures the store works around, such as a bookkeeping file it could not
+	// write. Nil discards them.
+	Log *runlog.Logger
 }
 
 // NewStore returns a Store rooted under baseDir for the given resolved repoRoot.

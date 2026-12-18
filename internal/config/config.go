@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 )
 
 type configFileName string
@@ -28,6 +29,8 @@ const (
 	userConfigFile        configFileName = "config.json"
 	// EnvDisable is the environment variable that turns every tc integration into a no-op.
 	EnvDisable = "TC_DISABLE"
+	// EnvVerbose prints every event of a run, with its code and attributes.
+	EnvVerbose = "TC_VERBOSE"
 )
 
 // Config holds user and repository configuration for testcache.
@@ -67,6 +70,16 @@ type rawConfig struct {
 func IsDisabled() bool {
 	v := os.Getenv(EnvDisable)
 	return v != "" && v != "0"
+}
+
+// IsVerbose reports whether TC_VERBOSE asks for every event of a run on stderr.
+func IsVerbose() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(EnvVerbose))) {
+	case "1", "true", "yes":
+		return true
+	default:
+		return false
+	}
 }
 
 // Load reads and merges config files from user config dir, repo root, and project root.

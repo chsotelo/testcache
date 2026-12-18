@@ -217,10 +217,8 @@ func TestExecuteAlertFeedsTheLineOnStdin(t *testing.T) {
 	if err != nil || !bytes.Equal(got, line) {
 		t.Fatalf("the alert command must read the log line on stdin, got %q err=%v", got, err)
 	}
-	var stderr bytes.Buffer
-	log.ReportAlertFailure(&stderr)
-	if stderr.Len() != 0 {
-		t.Fatalf("a successful alert reports nothing, got %q", stderr.String())
+	if msg := log.TakeAlertFailure(); msg != "" {
+		t.Fatalf("a successful alert reports nothing, got %q", msg)
 	}
 }
 
@@ -236,14 +234,12 @@ func TestExecuteAlertTimesOutAndReportsOnce(t *testing.T) {
 		t.Fatalf("the timeout did not stop the command: %s", elapsed)
 	}
 
-	var first, second bytes.Buffer
-	log.ReportAlertFailure(&first)
-	log.ReportAlertFailure(&second)
-	if !strings.Contains(first.String(), "tc: alertCommand failed: timed out") {
-		t.Fatalf("the next run must report the failure, got %q", first.String())
+	first, second := log.TakeAlertFailure(), log.TakeAlertFailure()
+	if !strings.Contains(first, "alertCommand failed: timed out") {
+		t.Fatalf("the next run must report the failure, got %q", first)
 	}
-	if second.Len() != 0 {
-		t.Fatalf("the failure must be reported once, got %q again", second.String())
+	if second != "" {
+		t.Fatalf("the failure must be reported once, got %q again", second)
 	}
 }
 
@@ -252,9 +248,7 @@ func TestExecuteAlertReportsAFailingCommand(t *testing.T) {
 	if err := log.ExecuteAlert(AlertRequest{Command: "exit 3", Line: []byte("{}\n"), Timeout: AlertTimeout}); err == nil {
 		t.Fatal("expected an error for a failing alert command")
 	}
-	var stderr bytes.Buffer
-	log.ReportAlertFailure(&stderr)
-	if !strings.Contains(stderr.String(), "alertCommand failed: exit status 3") {
-		t.Fatalf("unexpected report: %q", stderr.String())
+	if msg := log.TakeAlertFailure(); !strings.Contains(msg, "alertCommand failed: exit status 3") {
+		t.Fatalf("unexpected report: %q", msg)
 	}
 }

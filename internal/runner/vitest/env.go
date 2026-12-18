@@ -2,15 +2,14 @@ package vitest
 
 import (
 	"fmt"
-	"io"
-	"os"
 	"path/filepath"
-	"strings"
+	"time"
 
 	"github.com/chsotelo/testcache/internal/cache"
 	"github.com/chsotelo/testcache/internal/config"
 	"github.com/chsotelo/testcache/internal/fingerprint"
 	"github.com/chsotelo/testcache/internal/runlog"
+	"github.com/chsotelo/testcache/internal/runner"
 )
 
 type runEnv struct {
@@ -29,7 +28,8 @@ type runEnv struct {
 	discovery    *discoveryMemo
 	envPairs     []fingerprint.EnvPair
 	quarantine   *quarantineIndex
-	verbose      bool
+	// log reports what happens during the run; see runlog.Logger.
+	log *runlog.Logger
 	// projects describes the Vitest projects the last run resolved. Zero value means the
 	// config declares none, and every key stays what a suite without projects computes.
 	projects projectScope
@@ -52,7 +52,7 @@ type discoveryMemo struct {
 	candidates []string
 }
 
-func (r *Runner) prepareEnv(workDir string, parsed ParsedArgs, allowNode bool, stderr io.Writer) (*runEnv, error) {
+func (r *Runner) prepareEnv(workDir string, parsed ParsedArgs, allowNode bool, log *runlog.Logger) (*runEnv, error) {
 	projRootHint := resolveProjRootHint(workDir, parsed.RootDir)
 	repoRoot := fingerprint.FindRepoRoot(projRootHint)
 
@@ -61,6 +61,7 @@ func (r *Runner) prepareEnv(workDir string, parsed ParsedArgs, allowNode bool, s
 		return nil, err
 	}
 	store := cache.NewStore(baseCacheDir, repoRoot)
+	store.Log = log.With(runlog.ComponentCache)
 	fileCache, err := cache.LoadFileHashCache(filepath.Join(store.RepoDir, "filehashes.json"))
 	if err != nil {
 		return nil, err
@@ -76,8 +77,7 @@ func (r *Runner) prepareEnv(workDir string, parsed ParsedArgs, allowNode bool, s
 	if err != nil {
 		return nil, err
 	}
-	verbose := isVerboseEnv()
-	configureHasher(hasher, cfg.NormalizeHash, verbose, stderr)
+	configureHasher(hasher, cfg.NormalizeHash, log)
 	node, err := resolveNodeVersion(nodeVersionRequest{baseCacheDir: baseCacheDir, projectRoot: proj.ProjectRoot, allowNode: allowNode})
 	if err != nil {
 		return nil, err
@@ -95,7 +95,7 @@ func (r *Runner) prepareEnv(workDir string, parsed ParsedArgs, allowNode bool, s
 		nodeUncached: node.uncached,
 		cfgInputsKey: cache.ConfigInputsKey(relSlashPath(proj.RepoRoot, proj.ProjectRoot), relSlashPath(proj.RepoRoot, proj.BaseConfigFile), parsed.Mode, ""),
 		quarantine:   loadQuarantineIndex(store),
-		verbose:      verbose,
+		log:          log,
 	}
 	env.cfgInputs = store.LoadConfigInputs(env.cfgInputsKey)
 	if err := env.loadBaseInputs(); err != nil {
@@ -140,11 +140,12 @@ func (e *runEnv) loadProjectInputs() {
 	}
 }
 
-func configureHasher(hasher *fingerprint.Hasher, normalizeHash, verbose bool, stderr io.Writer) {
+func configureHasher(hasher *fingerprint.Hasher, normalizeHash bool, log *runlog.Logger) {
 	var logFn func(string, ...any)
-	if verbose && stderr != nil {
+	if log.Verbose() {
+		hashLog := log.With(runlog.ComponentHash)
 		logFn = func(format string, args ...any) {
-			logVerbose(true, stderr, format, args...)
+			hashLog.Debug(runlog.EventNormalizeFallback, fmt.Sprintf(format, args...))
 		}
 	}
 	hasher.Configure(fingerprint.HasherOptions{
@@ -165,14 +166,17 @@ func resolveProjRootHint(workDir, rootDir string) string {
 	return resolveRealPath(hint)
 }
 
-func isVerboseEnv() bool {
-	v := strings.ToLower(strings.TrimSpace(os.Getenv("TC_VERBOSE")))
-	return v == "1" || v == "true" || v == "yes"
+// runLogger returns the logger of a run: the caller's, or one on its trace and stderr.
+func runLogger(opts runner.RunOptions) *runlog.Logger {
+	if opts.Log != nil {
+		return opts.Log
+	}
+	return runlog.NewLogger(opts.Trace, opts.Stderr, config.IsVerbose())
 }
 
-func logVerbose(enabled bool, w io.Writer, format string, args ...any) {
-	if !enabled || w == nil {
-		return
-	}
-	fmt.Fprintf(w, "tc: [verbose] "+format+"\n", args...)
+// logPhase prints how long a phase took when TC_VERBOSE is set; the run log keeps the
+// durations in phases_ms.
+func (e *runEnv) logPhase(phase runlog.Phase, elapsed time.Duration, detail string) {
+	e.log.With(runlog.ComponentRun).Debug(runlog.EventPhaseTiming,
+		fmt.Sprintf("%s: %dms (%s)", phase, elapsed.Milliseconds(), detail))
 }

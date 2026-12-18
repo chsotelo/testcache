@@ -34,16 +34,17 @@ type runInvocation struct {
 func executeLoggedRun(inv runInvocation) int {
 	started := time.Now()
 	trace := openRunTrace(inv, started)
+	log := runlog.NewLogger(trace, inv.stderr, config.IsVerbose())
 	ctx, stop := notifyStopSignals()
 	defer stop()
 
-	out := runGuarded(ctx, inv, trace)
+	out := runGuarded(ctx, inv, trace, log)
 	if out.panicMsg != "" {
-		out = fallbackToPlainVitest(ctx, inv, trace, out)
+		out = fallbackToPlainVitest(ctx, inv, trace, log, out)
 	}
 	code := reportRunOutcome(inv.stderr, inv.label, out)
 	finishRunLog(runFinish{
-		inv: inv, trace: trace, started: started, outcome: out, code: code, interrupted: ctx.Err() != nil,
+		inv: inv, trace: trace, log: log, started: started, outcome: out, code: code, interrupted: ctx.Err() != nil,
 	})
 	return code
 }
@@ -52,17 +53,22 @@ func executeLoggedRun(inv runInvocation) int {
 // resolving the repository is recorded on the trace instead of stopping the run.
 func openRunTrace(inv runInvocation, started time.Time) (trace *runlog.Trace) {
 	trace = runlog.NewTrace(runlog.Record{
-		Time:      started.UTC().Format(time.RFC3339),
-		TCVersion: version,
-		Command:   string(inv.command),
-		Mode:      inv.mode,
-		InvokedBy: runlog.ReadInvoker(),
-		Cwd:       inv.workDir,
-		Argv:      append([]string{programName, string(inv.command)}, inv.args...),
+		SchemaVersion: runlog.SchemaVersion,
+		RunID:         runlog.NewRunID(),
+		Time:          runlog.FormatTime(started),
+		TCVersion:     version,
+		Command:       string(inv.command),
+		Mode:          inv.mode,
+		InvokedBy:     runlog.ReadInvoker(),
+		Cwd:           inv.workDir,
+		Argv:          append([]string{programName, string(inv.command)}, inv.args...),
+		Env:           runlog.Environment{OS: runtime.GOOS, Arch: runtime.GOARCH, CI: isCI()},
 	})
 	defer func() {
 		if r := recover(); r != nil {
-			trace.AddAnomaly(runlog.AnomalyInternalError, describePanic(r))
+			msg := describePanic(r)
+			trace.AddAnomaly(runlog.AnomalyInternalError, msg)
+			runlog.NewLogger(trace, nil, false).Error(runlog.EventPanic, "tc panicked while opening the run log", runlog.AttrError, msg)
 		}
 	}()
 	if inv.mode == runlog.ModeCache && config.IsDisabled() {
@@ -73,22 +79,32 @@ func openRunTrace(inv runInvocation, started time.Time) (trace *runlog.Trace) {
 	return trace
 }
 
-func (inv runInvocation) buildRunOptions(trace *runlog.Trace) runner.RunOptions {
+// isCI reports whether the CI variable most CI services set says this is a CI job.
+func isCI() bool {
+	switch strings.ToLower(os.Getenv("CI")) {
+	case "", "0", "false", "no":
+		return false
+	default:
+		return true
+	}
+}
+
+func (inv runInvocation) buildRunOptions(trace *runlog.Trace, log *runlog.Logger) runner.RunOptions {
 	return runner.RunOptions{
 		WorkDir: inv.workDir, Args: inv.args, NoCache: inv.noCache,
-		Stdout: inv.stdout, Stderr: inv.stderr, Trace: trace,
+		Stdout: inv.stdout, Stderr: inv.stderr, Trace: trace, Log: log,
 	}
 }
 
 // runGuarded runs the invocation and turns a panic into an outcome instead of a crash.
-func runGuarded(ctx context.Context, inv runInvocation, trace *runlog.Trace) runOutcome {
+func runGuarded(ctx context.Context, inv runInvocation, trace *runlog.Trace, log *runlog.Logger) runOutcome {
 	return awaitRunOrStop(ctx, func() (out runOutcome) {
 		defer func() {
 			if r := recover(); r != nil {
 				out = runOutcome{code: exitCodeFailure, panicMsg: describePanic(r)}
 			}
 		}()
-		opts := inv.buildRunOptions(trace)
+		opts := inv.buildRunOptions(trace, log)
 		if trace.CopyRecord().Mode == runlog.ModeDisabled {
 			code, err := vitest.RunPlain(ctx, opts)
 			return runOutcome{code: code, err: err}
@@ -100,13 +116,14 @@ func runGuarded(ctx context.Context, inv runInvocation, trace *runlog.Trace) run
 
 // fallbackToPlainVitest keeps the user's test run alive after a tc panic. If Vitest had
 // already finished, its verdict stands; otherwise plain Vitest runs with the same arguments.
-func fallbackToPlainVitest(ctx context.Context, inv runInvocation, trace *runlog.Trace, failed runOutcome) runOutcome {
+func fallbackToPlainVitest(ctx context.Context, inv runInvocation, trace *runlog.Trace, log *runlog.Logger, failed runOutcome) runOutcome {
 	trace.AddAnomaly(runlog.AnomalyInternalError, failed.panicMsg)
 	if exit := trace.CopyRecord().VitestExit; exit != nil {
-		fmt.Fprintf(inv.stderr, "tc: internal error (%s); keeping the vitest result\n", failed.panicMsg)
+		log.Error(runlog.EventPanic, "internal error; keeping the vitest result", runlog.AttrError, failed.panicMsg)
 		return runOutcome{code: *exit}
 	}
-	fmt.Fprintf(inv.stderr, "tc: internal error (%s); running plain vitest\n", failed.panicMsg)
+	log.Error(runlog.EventPanic, "internal error; running plain vitest", runlog.AttrError, failed.panicMsg)
+	log.Silent().Info(runlog.EventFallback, "plain vitest replaces the cached run")
 	trace.SetMode(runlog.ModeFallback)
 	return awaitRunOrStop(ctx, func() (out runOutcome) {
 		defer func() {
@@ -114,7 +131,7 @@ func fallbackToPlainVitest(ctx context.Context, inv runInvocation, trace *runlog
 				out = runOutcome{code: exitCodeFailure, err: fmt.Errorf("plain vitest fallback failed: %s", describePanic(r))}
 			}
 		}()
-		code, err := vitest.RunPlain(ctx, inv.buildRunOptions(trace))
+		code, err := vitest.RunPlain(ctx, inv.buildRunOptions(trace, log))
 		return runOutcome{code: code, err: err}
 	})
 }

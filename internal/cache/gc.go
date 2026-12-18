@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/chsotelo/testcache/internal/lock"
+	"github.com/chsotelo/testcache/internal/runlog"
 )
 
 const (
@@ -88,8 +89,82 @@ func (s *Store) RunGC(opts GCOptions) (GCResult, error) {
 			res.RemainingEntries++
 		}
 	}
-	_ = WriteFileAtomic(filepath.Join(s.RepoDir, gcStampName), []byte(now.UTC().Format(time.RFC3339)+"\n"), 0o644)
+	stamp := filepath.Join(s.RepoDir, gcStampName)
+	if err := WriteFileAtomic(stamp, []byte(now.UTC().Format(time.RFC3339)+"\n"), 0o644); err != nil {
+		// Without the stamp the next run collects again instead of waiting a day.
+		s.Log.With(runlog.ComponentGC).Warn(runlog.EventCacheWriteFailed, "could not save the gc stamp", "path", stamp, "error", err)
+	}
 	return res, nil
+}
+
+// idleTrashPrefix names a repository directory being removed, so no run ever opens it.
+const idleTrashPrefix = ".trash-"
+
+// RemoveIdleRepositories deletes the cache directories of repositories not used for maxAge,
+// except keep: a repository that was deleted or moved has no run left to collect its cache.
+// Its last use is the newest change among the directory's top-level files and directories,
+// which every run that stores or replays a result updates (stats.json at least). Each
+// directory is renamed before it is removed, so a run starting at that moment builds a new
+// one instead of writing into a half-deleted tree. It returns how many were removed; a
+// directory it could not remove is reported to log (may be nil).
+func RemoveIdleRepositories(baseDir, keep string, maxAge time.Duration, now time.Time, log *runlog.Logger) int {
+	if maxAge <= 0 {
+		return 0
+	}
+	items, err := os.ReadDir(baseDir)
+	if err != nil {
+		return 0
+	}
+	removed := 0
+	for _, item := range items {
+		name := item.Name()
+		dir := filepath.Join(baseDir, name)
+		if strings.HasPrefix(name, idleTrashPrefix) {
+			_ = os.RemoveAll(dir) // left by an earlier pass that stopped halfway
+			continue
+		}
+		if !item.IsDir() || name == keep || !isRepoDirName(name) || now.Sub(lastUse(dir)) <= maxAge {
+			continue
+		}
+		trash := filepath.Join(baseDir, idleTrashPrefix+name)
+		err := os.Rename(dir, trash)
+		if err == nil {
+			err = os.RemoveAll(trash)
+		}
+		if err != nil {
+			log.With(runlog.ComponentGC).Warn(runlog.EventIdleRepoFailed, "could not remove the cache of an unused repository", "dir", dir, "error", err)
+			continue
+		}
+		removed++
+	}
+	return removed
+}
+
+// isRepoDirName reports a name made by ComputeRepoID: 32 lowercase hex digits.
+func isRepoDirName(name string) bool {
+	if len(name) != 32 {
+		return false
+	}
+	for _, c := range name {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+func lastUse(dir string) time.Time {
+	var newest time.Time
+	if info, err := os.Stat(dir); err == nil {
+		newest = info.ModTime()
+	}
+	items, _ := os.ReadDir(dir)
+	for _, item := range items {
+		if info, err := item.Info(); err == nil && info.ModTime().After(newest) {
+			newest = info.ModTime()
+		}
+	}
+	return newest
 }
 
 // MaybeRunOpportunisticGC runs non-blocking GC at most once every 24 hours.

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os/exec"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -54,16 +55,73 @@ func queryVitestFiles(ctx context.Context, env *runEnv, parsed ParsedArgs) ([]li
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := runInProcessGroup(ctx, cmd); err != nil {
-		msg := strings.TrimSpace(stderr.String())
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("vitest list stopped: %w", ctx.Err())
+		}
+		msg := toolFailureMessage(stderr.String())
 		if msg == "" {
-			msg = strings.TrimSpace(stdout.String())
+			msg = toolFailureMessage(stdout.String())
 		}
-		if msg != "" {
-			return nil, fmt.Errorf("vitest list failed: %s", firstLine(msg))
+		if msg == "" {
+			msg = err.Error()
 		}
-		return nil, fmt.Errorf("vitest list failed: %w", err)
+		return nil, listError{detail: msg}
 	}
 	return parseVitestListJSON(stdout.Bytes())
+}
+
+// listError is a failure of `vitest list`. It is a problem of the project (a config that does
+// not load, a missing dependency), not of tc: the run goes on as plain Vitest, which reports
+// it in its own words.
+type listError struct{ detail string }
+
+func (e listError) Error() string { return "vitest list failed: " + e.detail }
+
+const (
+	// failureMessageLines is how many lines of a tool's output a failure message keeps.
+	failureMessageLines = 3
+	// failureMessageBytes caps a failure message, which also goes into the run log.
+	failureMessageBytes = 500
+)
+
+// toolFailureMessage condenses a failing tool's output into one line: its first lines that
+// say something, skipping Node's warnings, their hints and stack frames, which would
+// otherwise hide the real cause. Output made only of warnings keeps its first line.
+func toolFailureMessage(out string) string {
+	var kept []string
+	first := ""
+	for raw := range strings.SplitSeq(ansiEscape.ReplaceAllString(out, ""), "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" {
+			continue
+		}
+		if first == "" {
+			first = line
+		}
+		if isNoiseLine(line) {
+			continue
+		}
+		if kept = append(kept, line); len(kept) == failureMessageLines {
+			break
+		}
+	}
+	msg := strings.Join(kept, "; ")
+	if msg == "" {
+		msg = first
+	}
+	if len(msg) > failureMessageBytes {
+		msg = msg[:failureMessageBytes] + "..."
+	}
+	return msg
+}
+
+// ansiEscape matches a terminal color or style sequence, which a forced-color run prints.
+var ansiEscape = regexp.MustCompile("\x1b\\[[0-9;]*[A-Za-z]")
+
+// isNoiseLine reports a line of Node's warnings, of a stack trace or a Vitest divider.
+func isNoiseLine(line string) bool {
+	return strings.HasPrefix(line, "(node:") || strings.HasPrefix(line, "(Use `node --trace-") ||
+		strings.HasPrefix(line, "at ") || line == "^" || strings.HasPrefix(line, "⎯")
 }
 
 // listedFile is one entry of `vitest list --filesOnly --json`. projectName is empty when the

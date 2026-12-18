@@ -194,6 +194,7 @@ func runGC(args []string, workDir string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "tc gc: %v\n", err)
 		return 1
 	}
+	store.Log = runlog.NewLogger(nil, stderr, config.IsVerbose())
 	res, err := store.RunGC(cache.GCOptions{
 		MaxBytes: cfg.MaxCacheBytes,
 		MaxAge:   time.Duration(cfg.MaxAgeDays) * 24 * time.Hour,
@@ -205,6 +206,11 @@ func runGC(args []string, workDir string, stdout, stderr io.Writer) int {
 	}
 	fmt.Fprintf(stdout, "tc: gc removed %d files (%s), %d entries remaining (%s)\n",
 		res.RemovedFiles, formatBytes(res.RemovedBytes), res.RemainingEntries, formatBytes(res.RemainingBytes))
+	maxAge := time.Duration(cfg.MaxAgeDays) * 24 * time.Hour
+	gcLog := runlog.NewLogger(nil, stderr, config.IsVerbose())
+	if idle := cache.RemoveIdleRepositories(store.BaseDir, store.RepoID, maxAge, time.Now(), gcLog); idle > 0 {
+		fmt.Fprintf(stdout, "tc: removed the caches of %d repositories unused for %d days\n", idle, cfg.MaxAgeDays)
+	}
 	return 0
 }
 

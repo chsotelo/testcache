@@ -166,7 +166,7 @@ tc vitest related --run src/a.ts           # the tests that import src/a.ts, cac
 tc vitest run --changed origin/main        # the tests affected since origin/main, cached too
 tc vitest --no-cache tests/a.test.ts       # bypass cache read/write (like Go's -count=1)
 tc vitest --no-revalidate tests/a.test.ts  # disable revalidation sampling for one run
-TC_VERBOSE=1 tc vitest                     # print per-phase timings and counts to stderr
+TC_VERBOSE=1 tc vitest                     # print every event of the run, with per-phase timings, to stderr
 ```
 
 Cache inspection, verification, maintenance, and metadata commands:
@@ -177,7 +177,7 @@ Cache inspection, verification, maintenance, and metadata commands:
 | `tc explain [vitest args] [files...]` | Inspect cache status (`cached` or `not cached (<reason>)`) in pure Go without starting Node. |
 | `tc verify [vitest args] [files...]` | Pre-merge safety net: run selected files (default: all discovered) with no cache, compare against cached entries for the current keys, delete and quarantine stale entries, and exit `0` only when there are no stale entries and no failures. |
 | `tc quarantine [--clear <file>]` | List quarantined test files (with date and failing test names), or release a file with `--clear <file>`. |
-| `tc log [-n <runs>] [--anomalies] [--repo <path>] [--json]` | Show the last runs from the [run log](#run-log-and-anomalies) (default 20) as a table; `--anomalies` keeps the flagged ones, `--repo .` the current repository, `--json` prints the raw lines. |
+| `tc log [-n <runs>] [--anomalies] [--repo <path>] [--json] [--run <id>]` | Show the last runs from the [run log](#run-log-and-anomalies) (default 20) as a table; `--anomalies` keeps the flagged ones, `--repo .` the current repository, `--json` prints the raw lines, `--run <id>` shows the runs whose id starts with `<id>` in full, events included. |
 | `tc doctor` | Check the install: binary, `TC_DISABLE`, script shell, Node preload (file and `NODE_OPTIONS`), failures the preload logged, and the last runs by how they reached `tc`. Exits `1` when something is broken (a configured script shell or preload that does not exist). |
 | `tc stats` | Show repo ID, cache directory, cumulative hits/misses, time saved, entry count, and cache size. |
 | `tc gc` | Run blocking garbage collection (`maxAgeDays`, `maxCacheBytes` LRU eviction) and clean stale temp/run files. |
@@ -204,7 +204,7 @@ The `[tc total]` lines and the last line are there for whoever filters the outpu
 
 ### Verbose Diagnostics (`TC_VERBOSE=1`)
 
-Setting `TC_VERBOSE=1` prints one line per phase to `stderr`, prefixed with `tc:`:
+Setting `TC_VERBOSE=1` prints every [event](#events) of the run to `stderr`, the debug ones included: one line per phase, and after the message of each stored event its component, code and attributes in brackets.
 
 ```text
 tc: [verbose] discover: 1ms (cache, 5 files)
@@ -311,16 +311,21 @@ Vitest runs in its own process group. On `SIGINT` or `SIGTERM`, `tc` sends `SIGT
 Every `tc vitest` and `tc verify` invocation appends exactly one JSON line to `~/.cache/testcache/runs.jsonl` (under `TESTCACHE_DIR` when set). A line is written with a single `O_APPEND` write under a kernel `flock`, so concurrent `tc` processes never interleave. When the file is over 10 MiB it is rotated to `runs.jsonl.1` and then `runs.jsonl.2`: three files at most.
 
 ```json
-{"time":"2026-11-20T15:04:05Z","tc_version":"v0.3.0","command":"vitest","mode":"cache","invoked_by":"script-shell",
+{"schema_version":3,"run_id":"9f86d081884c7d65","time":"2026-11-20T15:04:05.120Z","end_time":"2026-11-20T15:04:07.013Z","tc_version":"v0.3.0","command":"vitest","mode":"cache","invoked_by":"script-shell",
  "repo_root":"/work/app","repo_id":"6c0fb44cf78b0a64eefe00726e860218","cwd":"/work/app","argv":["tc","vitest","run"],
  "files":{"discovered":42,"cached":40,"run":2,"uncacheable":0,"quarantined":0},
  "phases_ms":{"discover":2,"hashing":9,"lookup":3,"lock_wait":0,"run":1840,"persist":31,"gc":0},
- "duration_ms":1893,"vitest_exit":0,"tc_exit":0,"saved_s":63.2,"anomalies":[]}
+ "duration_ms":1893,"vitest_exit":0,"tc_exit":0,"saved_s":63.2,"anomalies":[],
+ "env":{"os":"linux","arch":"amd64","ci":false,"node":"v22.11.0","vitest":"3.2.4","package_manager":"pnpm/9.12.0","config_file":"vitest.config.ts"},
+ "events":[{"time":"2026-11-20T15:04:05.890Z","level":"info","component":"persist","code":"uncacheable_pass",
+   "msg":"a passing file was not cached","attrs":{"file":"tests/api.test.ts","reason":"spawns a child process"},"count":1}]}
 ```
 
 | Field | Meaning |
 | --- | --- |
-| `time` | Start of the run, UTC, RFC 3339. |
+| `schema_version` | Layout of the line. Lines without it were written before it existed and follow version 1, which lacks `run_id` and `end_time` and has `time` to the second. Version 2 lacks `env` and `events`. |
+| `run_id` | Random 16-hex-digit id of the run; the line an `alertCommand` receives carries it too. |
+| `time`, `end_time` | Start and end of the run, UTC, RFC 3339 with milliseconds. Lines are appended when a run ends, so sort by `time` to read them in start order. |
 | `tc_version`, `command`, `argv`, `cwd` | The binary, `vitest` or `verify`, and how it was called. `argv` is trimmed when a line would exceed 32 KiB. |
 | `mode` | `cache` (normal run), `verify`, `passthrough` (watch, UI, `--coverage`, no test files: handed to Vitest), `disabled` (`TC_DISABLE`), `fallback` (plain Vitest after a `tc` panic). |
 | `invoked_by` | `direct`, `script-shell`, `node-preload` or `claude-hook`, read from `TC_INVOKED_BY`, which the [integrations](#integrations) set. |
@@ -331,6 +336,9 @@ Every `tc vitest` and `tc verify` invocation appends exactly one JSON line to `~
 | `vitest_exit`, `tc_exit` | Exit codes; `vitest_exit` is `null` when Vitest did not run. |
 | `anomalies` | List of `{"code","detail"}`, empty for a normal run. |
 | `error` | Present only when `tc` itself failed. |
+| `env` | Where the run happened: `os`, `arch`, `ci` (the `CI` variable is set), and once the project is inspected `node`, `vitest`, `package_manager` (from `npm_config_user_agent`, else the lockfile) and `config_file` (relative to the repository). Compare them across runs to see what a repository that fails has in common. |
+| `events` | The structured log of the run, oldest first; see [Events](#events). Always a list. |
+| `events_dropped` | Present when the run had more than 64 distinct events: how many were not kept. |
 
 ### Anomaly codes
 
@@ -343,19 +351,84 @@ Every `tc vitest` and `tc verify` invocation appends exactly one JSON line to `~
 | `quarantined` | The run executed files that were already quarantined; they keep running uncached until `tc quarantine --clear <file>`. |
 | `interrupted` | The run was stopped by `SIGINT` or `SIGTERM`. |
 | `internal_error` | `tc` itself failed: a recovered panic, an unexpected I/O error, a corrupt cache file. Errors caused by how `tc` was called (no Vitest in the project, a missing target file) set `error` without this code. |
+| `discovery_failed` | Vitest could not list the test files (`detail` holds its error, without Node's warnings): usually a config that does not load or a missing dependency. `tc` ran plain Vitest instead (`mode` `passthrough`), so the run still happened and showed the error in Vitest's words. |
 | `node_version_mismatch` | Vitest ran on another Node than the one in the cache keys; nothing was cached. |
+
+### Events
+
+Everything `tc` reports during a run goes through one logger, which writes the same event to stderr and to the `events` of the run's line. Each event has the same fields:
+
+| Field | Meaning |
+| --- | --- |
+| `time` | When it happened (first occurrence), UTC with milliseconds. |
+| `level` | `info`, `notice`, `warn` or `error` (see below). |
+| `component` | The part of `tc` it comes from: `cli`, `setup`, `discover`, `hash`, `lookup`, `lock`, `run`, `persist`, `quarantine`, `cache`, `gc`, `runlog`, or `js.config` / `js.worker` for the scripts `tc` loads into Vitest. |
+| `code` | Stable snake_case name, meant for queries. |
+| `msg` | What happened, in words. |
+| `attrs` | Details as strings: `error` holds the error, `file` the test file, `path` a cache file, and so on. |
+| `count` | How many times it happened. Repeats of the same level, component, code and message are merged into the first, which keeps its `attrs`: every Vitest worker that hits the same failure adds to one event. |
+
+| Level | Stored | Printed on stderr |
+| --- | --- | --- |
+| `debug` | no | only with `TC_VERBOSE=1` (phase timings, normalization fallbacks) |
+| `info` | yes | only with `TC_VERBOSE=1` |
+| `notice` | yes | always, as `tc: <msg>` |
+| `warn` | yes | always, as `tc: warning: <msg>: <error>` |
+| `error` | yes | always, as `tc: error: <msg>: <error>` |
+
+A failure `tc` already shows another way (the error that ends the run, files Vitest gave no result for) is stored without being printed twice. Messages and attribute values are cut at 2000 bytes.
+
+| Code | Level | Meaning |
+| --- | --- | --- |
+| `passthrough` | info | The run went to plain Vitest: a mode `tc` does not cache, or no test files. |
+| `changed_unavailable` | info | `--changed` could not list the changed files; plain Vitest ran. |
+| `discovery_failed` | warn | `vitest list` failed; plain Vitest ran. `attrs.error` holds Vitest's error. |
+| `queued` | notice | The run waited for another `tc` (a test file's key or the repository's Vitest slot). |
+| `uncacheable_pass` | info | A file passed and was not stored. One event per reason (`attrs.reason`, also in the message), counting the files, with the first as `attrs.file`. |
+| `static_graph_fallback` | warn | A worker left no V8 coverage for a file; its key uses the static import graph (`attrs.file`). |
+| `missing_results` | warn | Vitest reported nothing for some files (a crashed worker); `attrs.count`, `attrs.example`. |
+| `stale_entry` | notice | A cached pass failed with identical inputs and was quarantined. |
+| `quarantine_failed` | warn | That quarantine could not be written. |
+| `persist_failed` | warn | The results of the run could not be stored. |
+| `cache_write_failed` | warn | A bookkeeping file could not be written (statistics, file hashes, test list, explain record, gc stamp); `attrs.error` says why. The run is unaffected; the next one does more work. |
+| `cache_corrupt` | warn | An unreadable cache file was removed. |
+| `node_version_mismatch` | warn | Vitest ran on another Node than the cache keys assume; nothing was cached. |
+| `gc_done`, `idle_repos_removed` | info | What the daily collection removed. |
+| `idle_repo_remove_failed` | warn | The cache of an unused repository could not be removed. |
+| `lock_release_failed` | debug | A key lock file could not be closed. |
+| `panic` | error | `tc` panicked; plain Vitest ran or its result was kept. |
+| `fallback_plain_vitest` | info | Plain Vitest replaced the cached run after a panic. |
+| `run_failed` | error | `tc` ended with an error (also in `error`). |
+| `alert_failed` | warn | The `alertCommand` of an earlier run failed. |
+| `js_events_unreadable` | warn | The events file of the Vitest scripts could not be read, or held malformed lines. |
+| `hook_install_failed` | warn | `js.worker`: a runtime hook could not be installed (`attrs.hook`, `attrs.node`); that worker's passes are not cached. |
+| `coverage_unavailable` | warn | `js.worker`: V8 coverage could not start or be read; the files are keyed on their static imports. |
+| `track_json_skipped` | warn | `js.config`: a `trackJson` file is tracked as a whole file (another plugin changes it, or it is not JSON). |
+| `vite_unresolved` | info | `js.config`: Vite could not be resolved from the project and was imported by name. |
+| `loader_hooks_unavailable` | info | `js.config`: the config's `vite` import could not be redirected; every `loadEnv` read is recorded. |
+
+The scripts write their events to `events.jsonl` in the run's temporary directory (`TESTCACHE_EVENTS_FILE`), and `tc` reads at most 4 MiB of it when Vitest exits, before anything else, so a run that crashed still says why. A component from a script is always under `js.`.
+
+To find what goes wrong in repositories you have not used `tc` in before:
+
+```sh
+jq -c 'select(.events[]? | .level == "warn" or .level == "error")
+       | {run_id, repo_root, env, events: [.events[] | select(.level == "warn" or .level == "error") | {component, code, msg, attrs, count}]}' \
+   ~/.cache/testcache/runs.jsonl
+jq -r '.events[]? | "\(.level) \(.component) \(.code)"' ~/.cache/testcache/runs.jsonl | sort | uniq -c | sort -rn
+```
 
 ### `tc log`
 
 ```text
 $ tc log --repo . -n 3
-TIME (UTC)            REPO  VIA           MODE   CACHED/RUN/ALL  DURATION  EXIT  SAVED  ANOMALIES
-2026-11-20T15:04:05Z  app   script-shell  cache  40/2/42         1.9s      0     63.2s  -
-2026-11-20T15:09:41Z  app   claude-hook   cache  42/0/42         14ms      0     65.0s  -
-2026-11-20T15:20:02Z  app   direct        cache  41/1/42         6.3s      1     64.1s  stale_entry
+ID        TIME (UTC)                REPO  VIA           MODE   CACHED/RUN/ALL  DURATION  EXIT  SAVED  ANOMALIES
+9f86d081  2026-11-20T15:04:05.120Z  app   script-shell  cache  40/2/42         1.9s      0     63.2s  -
+1b4e28ba  2026-11-20T15:09:41.004Z  app   claude-hook   cache  42/0/42         14ms      0     65.0s  -
+e3b0c442  2026-11-20T15:20:02.377Z  app   direct        cache  41/1/42         6.3s      1     64.1s  stale_entry
 ```
 
-`tc log --anomalies --json | jq .` gives the full records, details included.
+`tc log --run e3b0` shows that run in full: command, exit codes, file counts, phases, `env`, anomalies and every event. `tc log --anomalies --json | jq .` gives the full records.
 
 ### Alerts (`alertCommand`)
 
@@ -365,7 +438,7 @@ When a run ends with any anomaly other than `interrupted` and `alertCommand` is 
 { "alertCommand": "curl -fsS -m 8 -d @- https://ntfy.example/tc-alerts" }
 ```
 
-The command runs in a detached helper process, so it can neither delay nor fail the test run. It is killed after 10 s. If it fails or times out, the next `tc` run prints the reason once on stderr (`tc: alertCommand failed: ...`).
+The command runs in a detached helper process, so it can neither delay nor fail the test run. It is killed after 10 s. If it fails or times out, the next `tc` run prints the reason once on stderr (`tc: warning: the alertCommand of an earlier run failed: ...`) and records it as an `alert_failed` event.
 
 ---
 
@@ -557,7 +630,7 @@ Example `testcache.json`:
   - `<cache-root>/node-versions.json`: shared `node --version` lookup cache (binary identity, plus version pins for shims).
   - `<cache-root>/preload-errors.log` (+ `.1`): runs the [Node preload](#node-preload) could not hand to `tc`.
   - `<cache-root>/runs.jsonl` (+ `.1`, `.2`), `runs.lock`, `alert-error.log`: the [run log](#run-log-and-anomalies), its append lock and the last `alertCommand` failure. `tc clean --all` removes them with everything else.
-- **Bounds & eviction**: bounded per repository by `maxCacheBytes` (default `1 GiB`) and `maxAgeDays` (default `30` days). Cache hits update entry/dep mtimes in place (throttled to 1 minute) for accurate LRU eviction. `tc` runs non-blocking opportunistic GC at most once every 24 hours after an actual test run; `tc gc` runs blocking GC immediately and removes orphaned temp/run files older than 1 hour.
+- **Bounds & eviction**: bounded per repository by `maxCacheBytes` (default `1 GiB`) and `maxAgeDays` (default `30` days). Cache hits update entry/dep mtimes in place (throttled to 1 minute) for accurate LRU eviction. `tc` runs non-blocking opportunistic GC at most once every 24 hours after an actual test run; `tc gc` runs blocking GC immediately and removes orphaned temp/run files older than 1 hour. Both also delete the cache directory of any other repository unused for `maxAgeDays`, so the cache of a deleted or moved checkout does not stay behind forever.
 
 ## License
 

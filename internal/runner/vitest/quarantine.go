@@ -4,7 +4,6 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"fmt"
-	"io"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -92,12 +91,15 @@ type quarantineRequest struct {
 	env         *runEnv
 	st          *targetState
 	failedTests []string
-	stderr      io.Writer
 }
 
 func quarantineStaleTest(req quarantineRequest) error {
 	if req.st.fullKey != "" {
-		_ = req.env.store.DeleteEntry(req.st.fullKey)
+		if err := req.env.store.DeleteEntry(req.st.fullKey); err != nil {
+			// The quarantine below keeps the stale pass from being replayed anyway.
+			req.env.log.With(runlog.ComponentQuarantine).Warn(runlog.EventCacheWriteFailed,
+				"could not delete a stale cache entry", "file", req.st.relPath, runlog.AttrError, err)
+		}
 	}
 	failed := append([]string(nil), req.failedTests...)
 	if len(failed) == 0 && req.st.relPath != "" {
@@ -115,10 +117,15 @@ func quarantineStaleTest(req quarantineRequest) error {
 	}
 	req.env.quarantine.recordEntry(entry)
 	req.env.trace.AddAnomaly(runlog.AnomalyStaleEntry, relRepo+" was cached as passing and failed with identical inputs")
-	if req.stderr != nil {
-		fmt.Fprintf(req.stderr, "tc: %s %s\n", req.st.relPath, quarantineReasonText)
-	}
+	req.env.log.With(runlog.ComponentQuarantine).Notice(runlog.EventStaleEntry,
+		req.st.relPath+" "+string(quarantineReasonText), "file", relRepo)
 	return nil
+}
+
+// logQuarantineFailure reports a stale pass that could not be quarantined.
+func (e *runEnv) logQuarantineFailure(st *targetState, err error) {
+	e.log.With(runlog.ComponentQuarantine).Warn(runlog.EventQuarantineFailed,
+		"failed to record quarantine for "+st.relPath, "file", st.relPath, runlog.AttrError, err)
 }
 
 func formatQuarantineExplainReason(entry cache.QuarantineEntry) string {

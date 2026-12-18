@@ -16,6 +16,7 @@ import (
 type runFinish struct {
 	inv         runInvocation
 	trace       *runlog.Trace
+	log         *runlog.Logger
 	started     time.Time
 	outcome     runOutcome
 	code        int
@@ -35,23 +36,25 @@ func finishRunLog(fin runFinish) {
 	if err != nil {
 		return
 	}
-	log := runlog.OpenLog(baseDir)
-	log.ReportAlertFailure(stderr)
+	runLog := runlog.OpenLog(baseDir)
+	if msg := runLog.TakeAlertFailure(); msg != "" {
+		fin.log.With(runlog.ComponentRunLog).Warn(runlog.EventAlertFailed, "the alertCommand of an earlier run failed", runlog.AttrError, msg)
+	}
 
 	rec := completeRecord(fin)
-	if history, err := log.ReadRepoHistory(rec.RepoID); err == nil {
+	if history, err := runLog.ReadRepoHistory(rec.RepoID); err == nil {
 		rec.Anomalies = append(rec.Anomalies, runlog.DetectAnomalies(rec, history)...)
 	}
 	line, err := runlog.EncodeLine(rec)
 	if err == nil {
-		err = log.AppendLine(line)
+		err = runLog.AppendLine(line)
 	}
 	if err != nil {
 		fmt.Fprintf(stderr, "tc: warning: %v\n", err)
 		return
 	}
 	if runlog.ShouldAlert(rec) {
-		startAlert(alertStart{rec: rec, line: line, workDir: fin.inv.workDir, log: log})
+		startAlert(alertStart{rec: rec, line: line, workDir: fin.inv.workDir, log: runLog})
 	}
 }
 
@@ -63,9 +66,13 @@ func completeRecord(fin runFinish) runlog.Record {
 		trace.AddAnomaly(runlog.AnomalyInterrupted, "stopped by a signal")
 	case err != nil && !runner.IsUsageError(err):
 		trace.AddAnomaly(runlog.AnomalyInternalError, err.Error())
+		// reportRunOutcome already printed the error.
+		fin.log.Silent().Error(runlog.EventRunFailed, "tc failed", runlog.AttrError, err)
 	}
 	rec := trace.CopyRecord()
-	rec.DurationMs = time.Since(fin.started).Milliseconds()
+	ended := time.Now()
+	rec.EndTime = runlog.FormatTime(ended)
+	rec.DurationMs = ended.Sub(fin.started).Milliseconds()
 	rec.TCExit = fin.code
 	if fin.outcome.err != nil && !fin.interrupted {
 		rec.Error = fin.outcome.err.Error()

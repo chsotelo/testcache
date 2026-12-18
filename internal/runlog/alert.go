@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -60,18 +59,16 @@ func (l Log) SaveAlertFailure(failure error) {
 	_ = os.WriteFile(filepath.Join(l.Dir, alertErrorFile), []byte(failure.Error()+"\n"), 0o644)
 }
 
-// ReportAlertFailure prints the failure of an earlier alertCommand to stderr, once.
-func (l Log) ReportAlertFailure(stderr io.Writer) {
+// TakeAlertFailure returns the failure of an earlier alertCommand, once, or "".
+func (l Log) TakeAlertFailure() string {
 	p := filepath.Join(l.Dir, alertErrorFile)
 	data, err := os.ReadFile(p)
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
 			_ = os.Remove(p)
 		}
-		return
+		return ""
 	}
 	_ = os.Remove(p)
-	if msg := strings.TrimSpace(string(data)); msg != "" && stderr != nil {
-		fmt.Fprintf(stderr, "tc: %s\n", msg)
-	}
+	return strings.TrimSpace(string(data))
 }

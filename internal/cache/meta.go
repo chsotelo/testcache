@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/chsotelo/testcache/internal/runlog"
 )
 
 const latestPrefix = "latest-"
@@ -93,7 +95,9 @@ func (s *Store) SaveDiscovery(rec DiscoveryRecord) error {
 		return fmt.Errorf("save discovery %s: %w", rec.Key, err)
 	}
 	if rec.ProjectRoot != "" {
-		_ = writeJSONAtomic(s.latestDiscoveryPath(rec.ProjectRoot), rec)
+		if err := writeJSONAtomic(s.latestDiscoveryPath(rec.ProjectRoot), rec); err != nil {
+			s.Log.With(runlog.ComponentCache).Warn(runlog.EventCacheWriteFailed, "could not save the latest test list", "project", rec.ProjectRoot, "error", err)
+		}
 	}
 	return nil
 }

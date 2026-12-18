@@ -19,6 +19,9 @@ type RunOptions struct {
 	Stderr       io.Writer
 	// Trace, when set, collects what the run did for the run log.
 	Trace *runlog.Trace
+	// Log reports what happens during the run. When nil, the runner builds one on Trace and
+	// Stderr.
+	Log *runlog.Logger
 }
 
 // Runner executes a test suite with content-addressed caching.
