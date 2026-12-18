@@ -69,6 +69,8 @@ func (r *Runner) executeMissed(ctx context.Context, req missedRunRequest) (misse
 	proc, err := runVitestProcess(ctx, req)
 	if proc.runDir != "" {
 		defer os.RemoveAll(proc.runDir)
+		// Read before anything else: a run that crashed may have said why.
+		ingestScriptEvents(req.env.log, filepath.Join(proc.runDir, scriptEventsFile))
 	}
 	res := missedRunResult{exitCode: proc.exitCode}
 	if err != nil {
@@ -80,7 +82,7 @@ func (r *Runner) executeMissed(ctx context.Context, req missedRunRequest) (misse
 		res.missing = filesWithoutResult(proc.reportPath, req.misses)
 	}
 	if req.opts.NoCache || req.parsed.NoCache {
-		logVerbose(req.env.verbose, req.opts.Stderr, "persist: 0ms (0 saved, skipped)")
+		req.env.logPhase(runlog.PhasePersist, 0, "0 saved, skipped")
 		return res, nil
 	}
 	persistStart := time.Now()
@@ -89,12 +91,11 @@ func (r *Runner) executeMissed(ctx context.Context, req missedRunRequest) (misse
 		wallMs: proc.wallMs, runCount: len(req.misses), window: window, stdout: req.opts.Stdout, stderr: req.opts.Stderr,
 	})
 	if err != nil {
-		fmt.Fprintf(req.opts.Stderr, "tc: warning: failed to save cache entries: %v\n", err)
+		req.env.log.With(runlog.ComponentPersist).Warn(runlog.EventPersistFailed, "failed to save cache entries", runlog.AttrError, err)
 		req.env.trace.AddAnomaly(runlog.AnomalyInternalError, fmt.Sprintf("failed to save cache entries: %v", err))
 	}
 	req.env.trace.AddPhase(runlog.PhasePersist, time.Since(persistStart))
-	logVerbose(req.env.verbose, req.opts.Stderr, "persist: %dms (%d saved, %d misses)",
-		time.Since(persistStart).Milliseconds(), saved, len(req.misses))
+	req.env.logPhase(runlog.PhasePersist, time.Since(persistStart), fmt.Sprintf("%d saved, %d misses", saved, len(req.misses)))
 	return res, nil
 }
 
@@ -105,7 +106,7 @@ func runVitestProcess(ctx context.Context, req missedRunRequest) (vitestProcessR
 	}
 	slotStart := time.Now()
 	semGuard, err := lock.AcquireSlot(req.env.store.LocksDir(), string(pkgVitest)+"-"+req.env.store.CheckoutID, req.env.cfg.MaxConcurrentRuns, func() {
-		fmt.Fprintf(req.opts.Stderr, "tc: queued (another vitest run is active for this repo)\n")
+		req.env.log.With(runlog.ComponentLock).Notice(runlog.EventQueued, "queued (another vitest run is active for this repo)")
 	})
 	if err != nil {
 		return vitestProcessResult{exitCode: 1}, fmt.Errorf("acquire vitest semaphore: %w", err)
@@ -130,7 +131,7 @@ func runVitestProcess(ctx context.Context, req missedRunRequest) (vitestProcessR
 	if err == nil {
 		req.env.trace.SetVitestExit(exitCode)
 	}
-	logVerbose(req.env.verbose, req.opts.Stderr, "run: %dms (%d files, exit %d)", wallMs, len(req.toRun), exitCode)
+	req.env.logPhase(runlog.PhaseRun, time.Since(start), fmt.Sprintf("%d files, exit %d", len(req.toRun), exitCode))
 	res := vitestProcessResult{
 		runDir: runDir, covDir: covDir, reportPath: reportPath, exitCode: exitCode, wallMs: wallMs,
 	}
@@ -191,6 +192,7 @@ func buildVitestCmd(req vitestCmdRequest) *exec.Cmd {
 		"TESTCACHE_PASS_REPORTER_CLI="+boolFlag(req.parsed.HasReporter),
 		"TESTCACHE_COVERAGE_DIR="+req.covDir,
 		"TESTCACHE_REPORT_FILE="+req.reportPath,
+		"TESTCACHE_EVENTS_FILE="+filepath.Join(filepath.Dir(req.reportPath), scriptEventsFile),
 	)
 	if files := req.env.cfg.TrackJSONFiles; len(files) > 0 {
 		list, _ := json.Marshal(files)

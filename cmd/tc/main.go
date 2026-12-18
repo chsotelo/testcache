@@ -120,7 +120,7 @@ func printUsage(w io.Writer) {
 		"  tc explain [vitest args] [files...]",
 		"  tc verify [vitest args] [files...]",
 		"  tc quarantine [--clear <file>]",
-		"  tc log [-n <runs>] [--anomalies] [--repo <path>] [--json]",
+		"  tc log [-n <runs>] [--anomalies] [--repo <path>] [--json] [--run <id>]",
 		"  tc script-shell -c <command>   (npm/pnpm script shell, installed as tc-shell)",
 		"  tc claude-hook                 (Claude Code PreToolUse hook, reads JSON on stdin)",
 		"  tc doctor                      (check the install, the integrations and logged failures)",

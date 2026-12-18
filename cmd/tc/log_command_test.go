@@ -21,7 +21,14 @@ func seedLog(t *testing.T, p *fakeProject) []string {
 		{Time: "2026-11-20T10:02:00Z", RepoRoot: p.dir, Mode: runlog.ModeVerify, InvokedBy: runlog.InvokerScriptShell,
 			Files: runlog.FileCounts{Discovered: 5, Run: 5}, DurationMs: 130000, VitestExit: &exit, TCExit: 1,
 			Anomalies: []runlog.Anomaly{{Code: runlog.AnomalySlowRun, Detail: "took 130s"}}},
-		{Time: "2026-11-20T10:03:00Z", RepoRoot: p.dir, Mode: runlog.ModePassthrough, InvokedBy: runlog.InvokerDirect, DurationMs: 900},
+		{Time: "2026-11-20T10:03:00Z", RepoRoot: p.dir, Mode: runlog.ModePassthrough, InvokedBy: runlog.InvokerDirect, DurationMs: 900,
+			RunID: "0123abcd99887766", Env: runlog.Environment{OS: "linux", Arch: "amd64", Node: "v22.1.0", Vitest: "3.2.4", PackageManager: "pnpm"},
+			Events: []runlog.Event{
+				{Time: "2026-11-20T10:03:00.100Z", Level: runlog.LevelWarn, Component: runlog.ComponentDiscover, Code: runlog.EventDiscoveryFailed,
+					Msg: "vitest list failed; running plain vitest", Attrs: map[string]string{"error": "Error: config broke"}, Count: 1},
+				{Time: "2026-11-20T10:03:00.200Z", Level: runlog.LevelWarn, Component: runlog.ComponentJSWorker, Code: "coverage_unavailable",
+					Msg: "V8 coverage could not start", Count: 7},
+			}},
 	}
 	log := runlog.OpenLog(p.cacheDir)
 	lines := make([]string, len(records))
@@ -58,14 +65,14 @@ func TestLogCommandPrintsACompactTable(t *testing.T) {
 	if len(rows) != 5 {
 		t.Fatalf("expected a header and 4 runs:\n%s", strings.Join(rows, "\n"))
 	}
-	if got := strings.Join(strings.Fields(rows[0]), " "); got != "TIME (UTC) REPO VIA MODE CACHED/RUN/ALL DURATION EXIT SAVED ANOMALIES" {
+	if got := strings.Join(strings.Fields(rows[0]), " "); got != "ID TIME (UTC) REPO VIA MODE CACHED/RUN/ALL DURATION EXIT SAVED ANOMALIES" {
 		t.Fatalf("unexpected header: %q", got)
 	}
 	wantRows := []string{
-		"2026-11-20T10:00:00Z proj direct cache 5/0/5 12ms 0 3.2s -",
-		"2026-11-20T10:01:00Z repo claude-hook cache 8/1/9 2.4s 0 0.0s stale_entry,node_version_mismatch",
-		"2026-11-20T10:02:00Z proj script-shell verify 0/5/5 130.0s 1 0.0s slow_run",
-		"2026-11-20T10:03:00Z proj direct passthrough 0/0/0 900ms 0 0.0s -",
+		"- 2026-11-20T10:00:00Z proj direct cache 5/0/5 12ms 0 3.2s -",
+		"- 2026-11-20T10:01:00Z repo claude-hook cache 8/1/9 2.4s 0 0.0s stale_entry,node_version_mismatch",
+		"- 2026-11-20T10:02:00Z proj script-shell verify 0/5/5 130.0s 1 0.0s slow_run",
+		"0123abcd 2026-11-20T10:03:00Z proj direct passthrough 0/0/0 900ms 0 0.0s -",
 	}
 	for i, want := range wantRows {
 		if got := strings.Join(strings.Fields(rows[i+1]), " "); got != want {
@@ -105,5 +112,27 @@ func TestLogCommandFilters(t *testing.T) {
 		if code := runCLI(append([]string{"log"}, bad...), p.dir, &out, &errBuf); code != exitCodeUsage {
 			t.Errorf("tc log %v: expected exit %d, got %d", bad, exitCodeUsage, code)
 		}
+	}
+}
+
+func TestLogCommandShowsOneRunInFull(t *testing.T) {
+	p := newFakeProject(t, 0)
+	seedLog(t, p)
+
+	out := runLogCommand(t, p, "--run", "0123")
+	for _, want := range []string{
+		"run 0123abcd99887766",
+		"env        linux/amd64 ci=false node=v22.1.0 vitest=3.2.4 pm=pnpm config=-",
+		`warn       2026-11-20T10:03:00.100Z discover discovery_failed: vitest list failed; running plain vitest error="Error: config broke"`,
+		"js.worker coverage_unavailable: V8 coverage could not start (x7)",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing %q in:\n%s", want, out)
+		}
+	}
+
+	var stdout, stderr bytes.Buffer
+	if code := runCLI([]string{"log", "--run", "ffff"}, p.dir, &stdout, &stderr); code == 0 || !strings.Contains(stderr.String(), "no logged run") {
+		t.Fatalf("an unknown id must fail, got %d %q", code, stderr.String())
 	}
 }

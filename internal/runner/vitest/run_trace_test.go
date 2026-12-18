@@ -43,6 +43,15 @@ func TestRunTraceRecordsCountsPhasesAndExit(t *testing.T) {
 	if len(cold.Anomalies) != 0 {
 		t.Fatalf("a clean run has no anomalies: %+v", cold.Anomalies)
 	}
+	var unstored []runlog.Event
+	for _, ev := range cold.Events {
+		if ev.Code == runlog.EventUncacheablePass {
+			unstored = append(unstored, ev)
+		}
+	}
+	if len(unstored) != 1 || unstored[0].Count != cold.Files.Uncacheable || unstored[0].Attrs["reason"] != "excluded by testcache.json" {
+		t.Fatalf("every pass that is not stored is an event with its reason: %+v", unstored)
+	}
 
 	_, warm := runTraced(t, runner.RunOptions{WorkDir: projDir, NoRevalidate: true, Args: []string{"tests/a.test.ts"}})
 	if warm.Files != (runlog.FileCounts{Discovered: 1, Cached: 1}) || warm.VitestExit != nil || warm.SavedS <= 0 {

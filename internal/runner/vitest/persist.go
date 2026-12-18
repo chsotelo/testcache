@@ -12,6 +12,7 @@ import (
 
 	"github.com/chsotelo/testcache/internal/cache"
 	"github.com/chsotelo/testcache/internal/fingerprint"
+	"github.com/chsotelo/testcache/internal/runlog"
 )
 
 type coverageFile struct {
@@ -137,6 +138,9 @@ func persistRunResults(req persistResultsRequest) (int, error) {
 		if !ok {
 			// A file excluded by testcache.json: it ran, and its pass is never stored.
 			req.env.traceUnstoredPass(mod.Passed)
+			if mod.Passed {
+				req.env.logUnstoredPass(relSlashPath(req.env.proj.ProjectRoot, abs), reasonExcludedByConfig)
+			}
 			continue
 		}
 		if st.project.name == "" && mod.ProjectName != "" {
@@ -201,7 +205,9 @@ func (b moduleBatch) persistModule(st *targetState, mod reportModule) (bool, err
 	}
 	if reason := firstReason(b.runReason, st.uncacheable, mod.UncacheableReason); reason != "" {
 		req.env.traceUnstoredPass(true)
-		_ = saveUncacheablePassedMeta(req.env, req.parsed, st, reason)
+		if err := saveUncacheablePassedMeta(req.env, req.parsed, st, reason); err != nil {
+			req.env.logMetaFailure(st, err)
+		}
 		return false, nil
 	}
 	cached, err := savePassedModule(saveModuleRequest{
@@ -239,12 +245,20 @@ func handleFailedModule(req persistResultsRequest, st *targetState, mod reportMo
 			env:         req.env,
 			st:          st,
 			failedTests: mod.FailedTests,
-			stderr:      req.stderr,
-		}); err != nil && req.stderr != nil {
-			fmt.Fprintf(req.stderr, "tc: warning: failed to record quarantine for %s: %v\n", st.relPath, err)
+		}); err != nil {
+			req.env.logQuarantineFailure(st, err)
 		}
 	}
-	_ = saveFailedModuleMeta(req.env, req.parsed, st, readUncacheableReason(req.covDir, st.project.name, st.absPath))
+	if err := saveFailedModuleMeta(req.env, req.parsed, st, readUncacheableReason(req.covDir, st.project.name, st.absPath)); err != nil {
+		req.env.logMetaFailure(st, err)
+	}
+}
+
+// logMetaFailure reports a file whose explain record could not be written: only
+// "tc explain" loses its reason.
+func (e *runEnv) logMetaFailure(st *targetState, err error) {
+	e.log.With(runlog.ComponentPersist).Warn(runlog.EventCacheWriteFailed,
+		"could not save the explain record of "+st.relPath, "file", st.relPath, runlog.AttrError, err)
 }
 
 func savePassedModule(req saveModuleRequest) (bool, error) {
@@ -264,6 +278,8 @@ func savePassedModule(req saveModuleRequest) (bool, error) {
 	req.st.fallbackDeps = depRes.fallback
 	if depRes.fallback {
 		fmt.Fprintf(req.stdout, "tc: coverage data missing for %s; using static import graph fallback\n", req.st.relPath)
+		req.env.log.With(runlog.ComponentPersist).Silent().Warn(runlog.EventStaticGraphFallback,
+			"coverage data missing; keyed on the static import graph", "file", req.st.relPath)
 	}
 	depHashes, hashOK := req.env.hashDepPaths(depRes.deps)
 	globHashes, globOK := req.env.hashGlobDeps(depRes.globs)
@@ -363,10 +379,23 @@ func savePassedEntryAndMeta(in savePassedMetaRequest) error {
 	return req.env.store.SaveTestMeta(meta)
 }
 
+// saveUncacheablePassedMeta records a pass that is not stored, and why: in the run log and in
+// the explain record. Every path that drops a pass goes through here.
 func saveUncacheablePassedMeta(env *runEnv, parsed ParsedArgs, st *targetState, reason string) error {
+	env.logUnstoredPass(st.relPath, reason)
 	meta := buildTestMeta(env, parsed, st, true)
 	meta.UncacheableReason = reason
 	return env.store.SaveTestMeta(meta)
+}
+
+// reasonExcludedByConfig is why a file listed in testcache.json "exclude" is never stored.
+const reasonExcludedByConfig = "excluded by testcache.json"
+
+// logUnstoredPass records a pass that was not stored. The reason is part of the message, so
+// each reason is its own event, with the count of files and the first one as example.
+func (e *runEnv) logUnstoredPass(file, reason string) {
+	e.log.With(runlog.ComponentPersist).Info(runlog.EventUncacheablePass,
+		"a passing file was not cached: "+reason, "file", file, "reason", reason)
 }
 
 func saveFailedModuleMeta(env *runEnv, parsed ParsedArgs, st *targetState, uncacheableReason string) error {

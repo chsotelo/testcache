@@ -6,6 +6,7 @@ import (
 
 	"github.com/chsotelo/testcache/internal/cache"
 	"github.com/chsotelo/testcache/internal/fingerprint"
+	"github.com/chsotelo/testcache/internal/runlog"
 )
 
 type baseKeyTarget struct {
@@ -166,7 +167,10 @@ func (e *runEnv) rekeyDiscovery(parsed ParsedArgs) {
 	}
 	if rec := e.store.LoadDiscovery(e.discovery.key); rec != nil {
 		rec.Key = newKey
-		_ = e.store.SaveDiscovery(*rec)
+		if err := e.store.SaveDiscovery(*rec); err != nil {
+			e.log.With(runlog.ComponentDiscover).Warn(runlog.EventCacheWriteFailed,
+				"could not save the test file list", runlog.AttrError, err)
+		}
 	}
 }
 

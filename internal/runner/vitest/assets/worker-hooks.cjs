@@ -45,6 +45,7 @@ function getHookState() {
       readFileSync: cjsFs.readFileSync.bind(cjsFs),
       mkdirSync: cjsFs.mkdirSync.bind(cjsFs),
       writeFileSync: cjsFs.writeFileSync.bind(cjsFs),
+      appendFileSync: cjsFs.appendFileSync.bind(cjsFs),
       renameSync: cjsFs.renameSync.bind(cjsFs),
     },
     realpathCache: new Map(),
@@ -840,6 +841,23 @@ function hookSnapshotEnvironment(snapEnv) {
 
 const rawEnv = state.rawEnv;
 const coverageDir = rawEnv.TESTCACHE_COVERAGE_DIR;
+
+// Reports a problem to tc's run log: one JSON line in the file tc reads when Vitest exits.
+// Every worker writes its own; tc merges the repeats. Written with the unhooked fs, so it is
+// never an input of the test.
+function reportTcEvent(level, code, msg, attrs) {
+  const file = rawEnv.TESTCACHE_EVENTS_FILE;
+  if (!file) return;
+  try {
+    state.origFs.appendFileSync(file, `${JSON.stringify({ level, component: 'js.worker', code, msg, attrs })}\n`);
+  } catch {
+    // The run log is best effort: a test never fails because of it.
+  }
+}
+
+function errorText(err) {
+  return String(err?.message || err);
+}
 const repoRoot = realpathSafe(rawEnv.TESTCACHE_REPO_ROOT || process.cwd());
 const runtimeDir = rawEnv.TESTCACHE_RUNTIME_DIR ? realpathSafe(rawEnv.TESTCACHE_RUNTIME_DIR) : '';
 
@@ -928,6 +946,11 @@ for (const install of [
     install();
   } catch (err) {
     state.active.uncacheableReasons.push(`tc could not hook this runtime (${err?.message || err})`);
+    reportTcEvent('warn', 'hook_install_failed', 'tc could not hook this runtime; its passing files are not cached', {
+      hook: install.name,
+      error: errorText(err),
+      node: process.version,
+    });
   }
 }
 hookSnapshotEnvironment(globalThis.__vitest_worker__?.config?.snapshotOptions?.snapshotEnvironment);
@@ -963,8 +986,11 @@ try {
     }
     covStarted = true;
   }
-} catch {
+} catch (err) {
   covStarted = false;
+  reportTcEvent('warn', 'coverage_unavailable', 'V8 coverage could not start; tc keys these files on their static imports', {
+    error: errorText(err),
+  });
   if (state.session) {
     try {
       state.session.disconnect();
@@ -1063,8 +1089,11 @@ afterAll(async () => {
       const taken = await state.session.post('Profiler.takePreciseCoverage');
       result = taken?.result || [];
       hasCoverage = true;
-    } catch {
+    } catch (err) {
       hasCoverage = false;
+      reportTcEvent('warn', 'coverage_unavailable', 'V8 coverage could not be read; tc keys these files on their static imports', {
+        error: errorText(err),
+      });
     }
   }
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"sort"
@@ -52,10 +53,13 @@ type targetState struct {
 func (r *Runner) RunTests(ctx context.Context, opts runner.RunOptions) (int, error) {
 	parsed := ParseArgs(opts.Args)
 	workDir := resolveRealPath(opts.WorkDir)
+	log := runLogger(opts)
+	opts.Log = log
 	if parsed.BypassCache {
+		log.Info(runlog.EventPassthrough, "a vitest mode tc does not cache; running plain vitest")
 		return r.runPassthrough(ctx, workDir, opts)
 	}
-	env, err := r.prepareEnv(workDir, parsed, true, opts.Stderr)
+	env, err := r.prepareEnv(workDir, parsed, true, log)
 	if err != nil {
 		return 1, err
 	}
@@ -63,23 +67,32 @@ func (r *Runner) RunTests(ctx context.Context, opts runner.RunOptions) (int, err
 		sources, err := changedFiles(ctx, env.proj.ProjectRoot, parsed.ChangedSince)
 		if err != nil {
 			// Vitest reports a missing repository or an unknown commit itself.
-			logVerbose(env.verbose, opts.Stderr, "changed: %v", err)
+			log.With(runlog.ComponentDiscover).Info(runlog.EventChangedUnavailable,
+				"could not list the changed files; running plain vitest", runlog.AttrError, err)
 			return r.runPassthrough(ctx, workDir, opts)
 		}
 		parsed.RelatedSources = sources
 	}
-	defer func() { _ = env.fileCache.Save() }()
+	defer env.saveFileHashes()
 	env.attachTrace(opts.Trace)
 
 	discStart := time.Now()
 	disc, err := DiscoverTargets(ctx, DiscoverRequest{Env: env, WorkDir: workDir, Parsed: parsed, AllowNode: true})
+	if listErr := (listError{}); errors.As(err, &listErr) {
+		// The test run still happens: plain Vitest runs it and shows the project's error.
+		log.With(runlog.ComponentDiscover).Warn(runlog.EventDiscoveryFailed,
+			"vitest list failed; running plain vitest", runlog.AttrError, listErr.detail)
+		env.trace.AddAnomaly(runlog.AnomalyDiscoveryFailed, listErr.detail)
+		return r.runPassthrough(ctx, workDir, opts)
+	}
 	if err != nil {
 		return 1, err
 	}
 	env.trace.AddPhase(runlog.PhaseDiscover, time.Since(discStart))
-	logVerbose(env.verbose, opts.Stderr, "discover: %dms (%s, %d files)",
-		time.Since(discStart).Milliseconds(), disc.Source, len(disc.Cacheable)+len(disc.ExcludedByTC))
+	env.logPhase(runlog.PhaseDiscover, time.Since(discStart),
+		fmt.Sprintf("%s, %d files", disc.Source, len(disc.Cacheable)+len(disc.ExcludedByTC)))
 	if len(disc.Cacheable) == 0 && len(disc.ExcludedByTC) == 0 {
+		log.Info(runlog.EventPassthrough, "no test files to cache; running plain vitest")
 		return r.runPassthrough(ctx, workDir, opts)
 	}
 
@@ -98,7 +111,7 @@ func (r *Runner) buildExecutionPlan(env *runEnv, parsed ParsedArgs, opts runner.
 		return executionPlan{}, err
 	}
 	env.trace.AddPhase(runlog.PhaseHashing, time.Since(hashStart))
-	logVerbose(env.verbose, opts.Stderr, "hashing: %dms (%d files)", time.Since(hashStart).Milliseconds(), len(states))
+	env.logPhase(runlog.PhaseHashing, time.Since(hashStart), fmt.Sprintf("%d files", len(states)))
 
 	lookupStart := time.Now()
 	noCache := opts.NoCache || parsed.NoCache
@@ -109,8 +122,7 @@ func (r *Runner) buildExecutionPlan(env *runEnv, parsed ParsedArgs, opts runner.
 		randFn:       opts.RandFloat64,
 	})
 	env.trace.AddPhase(runlog.PhaseLookup, time.Since(lookupStart))
-	logVerbose(env.verbose, opts.Stderr, "lookup: %dms (%d hits, %d misses)",
-		time.Since(lookupStart).Milliseconds(), len(hits), len(misses))
+	env.logPhase(runlog.PhaseLookup, time.Since(lookupStart), fmt.Sprintf("%d hits, %d misses", len(hits), len(misses)))
 
 	plan := executionPlan{
 		env: env, parsed: parsed, opts: opts, noCache: noCache,
@@ -177,8 +189,8 @@ func (r *Runner) executeAndReport(ctx context.Context, plan executionPlan) (int,
 		exitCode, ran, missing = res.exitCode, res.ran, res.missing
 		ran.missingFiles = len(missing)
 	} else {
-		logVerbose(plan.env.verbose, plan.opts.Stderr, "run: 0ms (0 files, skipped)")
-		logVerbose(plan.env.verbose, plan.opts.Stderr, "persist: 0ms (0 saved, skipped)")
+		plan.env.logPhase(runlog.PhaseRun, 0, "0 files, skipped")
+		plan.env.logPhase(runlog.PhasePersist, 0, "0 saved, skipped")
 	}
 	releaseAll(guards)
 	guards = nil
@@ -203,7 +215,11 @@ func (r *Runner) executeAndReport(ctx context.Context, plan executionPlan) (int,
 	plan.env.trace.SetSavedMs(savedMs)
 	recordCacheActivity(plan, hits, len(toRun) > 0)
 	cachedFiles := len(replay)
-	_ = plan.env.store.RecordStats(int64(cachedFiles), int64(runFiles), savedMs)
+	if err := plan.env.store.RecordStats(int64(cachedFiles), int64(runFiles), savedMs); err != nil {
+		plan.env.log.With(runlog.ComponentCache).Warn(runlog.EventCacheWriteFailed,
+			"could not save the cache statistics", runlog.AttrError, err)
+	}
+	plan.env.traceMissingResults(missing)
 	printRunSummary(plan.opts.Stdout, runSummary{
 		totalFiles: totalFiles, cachedFiles: cachedFiles, runFiles: runFiles, savedMs: savedMs,
 		shard: plan.parsed.Shard, noReport: runFiles > 0 && !ran.known,
@@ -222,13 +238,22 @@ func recordCacheActivity(plan executionPlan, hits []*targetState, ranTests bool)
 		}
 		if ranTests {
 			if res, ran := plan.env.store.MaybeRunOpportunisticGC(plan.env.cfg.MaxCacheBytes, plan.env.cfg.MaxAgeDays); ran {
-				logVerbose(plan.env.verbose, plan.opts.Stderr, "gc: %dms (%d removed, %d remaining)",
-					time.Since(gcStart).Milliseconds(), res.RemovedFiles, res.RemainingEntries)
+				gcLog := plan.env.log.With(runlog.ComponentGC)
+				idle := cache.RemoveIdleRepositories(plan.env.store.BaseDir, plan.env.store.RepoID,
+					time.Duration(plan.env.cfg.MaxAgeDays)*24*time.Hour, time.Now(), gcLog)
+				gcLog.Info(runlog.EventGCDone, "gc collected the cache",
+					"removed_files", res.RemovedFiles, "removed_bytes", res.RemovedBytes,
+					"remaining_entries", res.RemainingEntries, "remaining_bytes", res.RemainingBytes)
+				if idle > 0 {
+					gcLog.Info(runlog.EventIdleReposRemoved, "gc removed the caches of unused repositories", "count", idle)
+				}
+				plan.env.logPhase(runlog.PhaseGC, time.Since(gcStart),
+					fmt.Sprintf("%d removed, %d remaining", res.RemovedFiles, res.RemainingEntries))
 				return
 			}
 		}
 	}
-	logVerbose(plan.env.verbose, plan.opts.Stderr, "gc: %dms (0 removed, skipped)", time.Since(gcStart).Milliseconds())
+	plan.env.logPhase(runlog.PhaseGC, time.Since(gcStart), "0 removed, skipped")
 }
 
 type partitionOptions struct {
@@ -427,7 +452,8 @@ func (r *Runner) lockAndRecheck(plan executionPlan) ([]*lock.Guard, []*targetSta
 		lockStart := time.Now()
 		g, err := lock.Acquire(lockPath, func() {
 			waited = true
-			fmt.Fprintf(plan.opts.Stderr, "tc: queued waiting for in-progress run of %s\n", st.relPath)
+			env.log.With(runlog.ComponentLock).Notice(runlog.EventQueued,
+				"queued waiting for in-progress run of "+st.relPath, "file", st.relPath)
 		})
 		env.trace.AddPhase(runlog.PhaseLockWait, time.Since(lockStart))
 		if err != nil {
@@ -439,7 +465,7 @@ func (r *Runner) lockAndRecheck(plan executionPlan) ([]*lock.Guard, []*targetSta
 			env.reloadConfigInputs(plan.parsed, sorted)
 		}
 		if !st.revalidating && !st.quarantined && env.lookupCachedEntry(st) {
-			_ = g.Release()
+			env.releaseGuard(g)
 			hits = append(hits, st)
 			continue
 		}
@@ -490,8 +516,16 @@ func collectPathsToRun(misses []*targetState, excluded []discoveredTarget) []str
 func releaseAll(guards []*lock.Guard) {
 	for _, g := range guards {
 		if g != nil {
+			// Closing the lock file is what frees the lock: an error here leaves nothing held.
 			_ = g.Release()
 		}
+	}
+}
+
+// releaseGuard frees one key lock, reporting a failure with TC_VERBOSE.
+func (e *runEnv) releaseGuard(g *lock.Guard) {
+	if err := g.Release(); err != nil {
+		e.log.With(runlog.ComponentLock).Debug(runlog.EventLockReleaseFailed, "could not release a key lock", runlog.AttrError, err)
 	}
 }
 

@@ -30,11 +30,12 @@ func (r *Runner) Verify(ctx context.Context, opts runner.RunOptions) (VerifyRepo
 		return VerifyReport{}, 2, runner.MarkUsageError(errors.New("verify does not support watch, related or passthrough flags"))
 	}
 	workDir := resolveRealPath(opts.WorkDir)
-	env, err := r.prepareEnv(workDir, parsed, true, opts.Stderr)
+	opts.Log = runLogger(opts)
+	env, err := r.prepareEnv(workDir, parsed, true, opts.Log)
 	if err != nil {
 		return VerifyReport{}, 1, err
 	}
-	defer func() { _ = env.fileCache.Save() }()
+	defer env.saveFileHashes()
 	env.attachTrace(opts.Trace)
 
 	discStart := time.Now()
@@ -143,9 +144,9 @@ func compareVerifyReport(req verifyCompareRequest) (VerifyReport, error) {
 			}
 			rep.StaleFiles = append(rep.StaleFiles, st.relPath)
 			if err := quarantineStaleTest(quarantineRequest{
-				env: req.env, st: st, failedTests: mod.FailedTests, stderr: req.stderr,
-			}); err != nil && req.stderr != nil {
-				fmt.Fprintf(req.stderr, "tc: warning: failed to record quarantine for %s: %v\n", st.relPath, err)
+				env: req.env, st: st, failedTests: mod.FailedTests,
+			}); err != nil {
+				req.env.logQuarantineFailure(st, err)
 			}
 			continue
 		}
