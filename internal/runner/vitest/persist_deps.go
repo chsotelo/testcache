@@ -2,10 +2,14 @@ package vitest
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
+
+	"github.com/chsotelo/testcache/internal/fingerprint"
 )
 
 type loadModuleDepsRequest struct {
@@ -54,22 +58,61 @@ func loadModuleDeps(req loadModuleDepsRequest) moduleDepsResult {
 	hasCov := cf.HasCoverage == nil || *cf.HasCoverage
 	importers := req.paths.projectModules(cf.ExecutedFiles, req.absTestPath)
 	loaded := req.paths.projectModules(cf.LoadedFiles, req.absTestPath)
+	executed := cf.ExecutedFiles
 	if !hasCov {
-		importers, loaded = req.staticImports, req.staticImports
+		importers, loaded, executed = req.staticImports, req.staticImports, req.staticImports
 	}
-	raw := make([]string, 0, len(importers)+len(cf.FsReads)+1)
-	raw = append(raw, importers...)
+	facts := req.facts.collectDeps(append([]string{req.absTestPath}, loaded...))
+	uncacheable := cf.UncacheableReason
+	if outside := req.paths.outsideModules(append(append([]string(nil), executed...), facts...)); uncacheable == "" && len(outside) > 0 {
+		uncacheable = outsideRootReason(req.repoRoot, outside)
+	}
+	whole, jsonDeps := importers, []string(nil)
+	if hasCov {
+		whole, jsonDeps = req.paths.splitJSONReads(importers, cf.JSONReads)
+	}
+	raw := make([]string, 0, len(whole)+len(cf.FsReads)+1)
+	raw = append(raw, whole...)
 	raw = append(raw, cf.FsReads...)
 	raw = append(raw, defaultSnapshotAbsPath(req.absTestPath))
-	raw = append(raw, req.facts.collectDeps(append([]string{req.absTestPath}, loaded...))...)
+	raw = append(raw, facts...)
 	globs := collectTestGlobs(collectGlobsRequest{
 		repoRoot: req.repoRoot, absTestPath: req.absTestPath,
 		importers: importers, globIndex: req.globIndex, paths: req.paths,
 	})
 	return moduleDepsResult{
-		deps: req.paths.normalizeDeps(raw), globs: globs,
-		envVars: normalizeEnvKeys(cf.EnvReads), uncacheableReason: cf.UncacheableReason, fallback: !hasCov,
+		deps: append(req.paths.normalizeDeps(raw), jsonDeps...), globs: globs,
+		envVars: normalizeEnvKeys(cf.EnvReads), uncacheableReason: uncacheable, fallback: !hasCov,
 	}
+}
+
+// jsonReadWhole stands for every read of a JSON file.
+const jsonReadWhole = "*"
+
+// splitJSONReads takes the JSON files a worker followed key by key out of the modules a test
+// depends on as a whole, and returns the dependency on just those keys. A file that was also
+// read another way (fs, a bare import, a query) is still listed whole by whoever saw it.
+func (r *realPaths) splitJSONReads(modules []string, jsonReads map[string][]string) (whole, partial []string) {
+	if len(jsonReads) == 0 {
+		return modules, nil
+	}
+	followed := make(map[string]struct{}, len(jsonReads))
+	for p, reads := range jsonReads {
+		rp := r.resolve(p)
+		if !r.isProjectFile(rp) || slices.Contains(reads, jsonReadWhole) {
+			continue
+		}
+		followed[rp] = struct{}{}
+		sorted := slices.Sorted(slices.Values(reads))
+		partial = append(partial, fingerprint.JoinJSONReads(relSlashPath(r.repoRoot, rp), slices.Compact(sorted)))
+	}
+	for _, m := range modules {
+		if _, ok := followed[m]; !ok {
+			whole = append(whole, m)
+		}
+	}
+	sort.Strings(partial)
+	return whole, partial
 }
 
 func readCoverageFile(covDir, projectName, absTestPath string) (coverageFile, bool) {
@@ -154,13 +197,47 @@ func (r *realPaths) projectModules(reported []string, absTestPath string) []stri
 }
 
 func (r *realPaths) isProjectFile(rp string) bool {
-	if !pathWithin(r.realRoot, rp) {
-		return false
+	return pathWithin(r.realRoot, rp) && r.isTrackableSource(rp)
+}
+
+// isTrackableSource reports whether a path is neither an installed package, nor git
+// internals, nor one of tc's own runtime files.
+func (r *realPaths) isTrackableSource(rp string) bool {
+	return !hasPathSegment(rp, string(dirNodeModules)) && !hasPathSegment(rp, ".git") && !pathWithin(r.runtimeDir, rp)
+}
+
+// outsideModules returns the source files a test ran that live outside the repository root,
+// sorted. Nothing tracks them, so the test cannot be cached. It happens when no .git marks
+// the top of a monorepo (a source archive, a Docker build context) and the package under
+// test is taken for the root, or when a linked package lives in another checkout. A path
+// that is not a file on disk is a Vite virtual module, not an input.
+func (r *realPaths) outsideModules(reported []string) []string {
+	seen := make(map[string]struct{})
+	var out []string
+	for _, p := range reported {
+		rp := r.resolve(p)
+		if _, dup := seen[rp]; dup || pathWithin(r.realRoot, rp) || !r.isTrackableSource(rp) {
+			continue
+		}
+		seen[rp] = struct{}{}
+		if info, err := os.Stat(rp); err != nil || info.IsDir() {
+			continue
+		}
+		out = append(out, rp)
 	}
-	if hasPathSegment(rp, string(dirNodeModules)) || hasPathSegment(rp, ".git") {
-		return false
+	sort.Strings(out)
+	return out
+}
+
+// outsideRootReason names the first such module and the root, which is what tells the user
+// whether a .git is missing above the project.
+func outsideRootReason(repoRoot string, outside []string) string {
+	more := ""
+	if len(outside) > 1 {
+		more = fmt.Sprintf(" and %d more", len(outside)-1)
 	}
-	return !pathWithin(r.runtimeDir, rp)
+	return fmt.Sprintf("it runs code outside the repository root, which tc does not track: %s%s (root: %s, the nearest directory with a .git, or the project itself when there is none)",
+		relSlashPath(repoRoot, outside[0]), more, repoRoot)
 }
 
 func pathWithin(dir, p string) bool {

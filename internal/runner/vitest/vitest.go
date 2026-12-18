@@ -165,6 +165,7 @@ func (r *Runner) executeAndReport(ctx context.Context, plan executionPlan) (int,
 		plan.env.traceFileCounts(counts)
 	}
 	exitCode, ran := 0, resultTally{known: true}
+	var missing []string
 	if len(toRun) > 0 {
 		res, err := r.executeMissed(ctx, missedRunRequest{
 			env: plan.env, parsed: plan.parsed, toRun: toRun, misses: misses, opts: plan.opts,
@@ -173,7 +174,8 @@ func (r *Runner) executeAndReport(ctx context.Context, plan executionPlan) (int,
 		if err != nil {
 			return maxInt(res.exitCode, 1), err
 		}
-		exitCode, ran = res.exitCode, res.ran
+		exitCode, ran, missing = res.exitCode, res.ran, res.missing
+		ran.missingFiles = len(missing)
 	} else {
 		logVerbose(plan.env.verbose, plan.opts.Stderr, "run: 0ms (0 files, skipped)")
 		logVerbose(plan.env.verbose, plan.opts.Stderr, "persist: 0ms (0 saved, skipped)")
@@ -206,6 +208,7 @@ func (r *Runner) executeAndReport(ctx context.Context, plan executionPlan) (int,
 		totalFiles: totalFiles, cachedFiles: cachedFiles, runFiles: runFiles, savedMs: savedMs,
 		shard: plan.parsed.Shard, noReport: runFiles > 0 && !ran.known,
 	})
+	printMissingResults(plan.opts.Stdout, missing)
 	printCachedHint(plan.opts.Stdout, cachedFiles)
 	return exitCode, nil
 }
@@ -386,14 +389,29 @@ func (e *runEnv) computeVariantKey(baseKey string, variant cache.DepVariant) (st
 func (e *runEnv) hashDepPaths(relPaths []string) ([]cache.DepHash, bool) {
 	hashes := make([]cache.DepHash, 0, len(relPaths))
 	for _, rel := range relPaths {
-		abs := filepath.Join(e.proj.RepoRoot, filepath.FromSlash(rel))
-		digest, err := e.hasher.HashDependency(abs)
+		digest, err := e.hashDep(rel)
 		if err != nil {
 			return nil, false
 		}
 		hashes = append(hashes, cache.DepHash{Path: rel, Hash: digest})
 	}
 	return hashes, true
+}
+
+// hashDep hashes one recorded dependency: a whole file, or the keys a test read of a JSON file.
+func (e *runEnv) hashDep(dep string) (string, error) {
+	rel, reads, partial := fingerprint.SplitJSONReads(dep)
+	abs := filepath.Join(e.proj.RepoRoot, filepath.FromSlash(rel))
+	if partial {
+		return e.hasher.HashJSONReads(abs, reads)
+	}
+	return e.hasher.HashDependency(abs)
+}
+
+// depFile is the file behind a recorded dependency, relative to the repository root.
+func depFile(dep string) string {
+	rel, _, _ := fingerprint.SplitJSONReads(dep)
+	return rel
 }
 
 func (r *Runner) lockAndRecheck(plan executionPlan) ([]*lock.Guard, []*targetState, []*targetState, error) {

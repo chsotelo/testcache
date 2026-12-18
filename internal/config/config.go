@@ -44,9 +44,14 @@ type Config struct {
 	RevalidateRate float64 `json:"revalidateRate"`
 	// AlertCommand runs through /bin/sh -c with the run-log line on stdin when a run has anomalies.
 	AlertCommand string `json:"alertCommand"`
+	// TrackJSON lists JSON files a test depends on key by key instead of as a whole, as written
+	// in the config files. TrackJSONFiles is what those patterns match on disk, absolute.
+	TrackJSON      []string `json:"trackJson"`
+	TrackJSONFiles []string `json:"-"`
 }
 
 type rawConfig struct {
+	TrackJSON         []string `json:"trackJson"`
 	Exclude           []string `json:"exclude"`
 	Env               []string `json:"env"`
 	MaxConcurrentRuns int      `json:"maxConcurrentRuns"`
@@ -94,11 +99,18 @@ func Load(repoRoot, projectRoot string) (Config, string, error) {
 		}
 		if loaded != nil {
 			cfg = mergeConfigs(cfg, *loaded)
+			files, err := expandTrackJSON(filepath.Dir(p), loaded.TrackJSON)
+			if err != nil {
+				return Config{}, "", fmt.Errorf("parse config %s: %w", p, err)
+			}
+			cfg.TrackJSONFiles = append(cfg.TrackJSONFiles, files...)
 		}
 	}
 
 	cfg.Exclude = dedupSorted(cfg.Exclude)
 	cfg.Env = dedupSorted(cfg.Env)
+	cfg.TrackJSON = dedupSorted(cfg.TrackJSON)
+	cfg.TrackJSONFiles = dedupSorted(cfg.TrackJSONFiles)
 	return cfg, hashConfig(cfg), nil
 }
 
@@ -145,6 +157,7 @@ func mergeConfigs(base Config, over rawConfig) Config {
 	out := base
 	out.Exclude = append(append([]string(nil), base.Exclude...), over.Exclude...)
 	out.Env = append(append([]string(nil), base.Env...), over.Env...)
+	out.TrackJSON = append(append([]string(nil), base.TrackJSON...), over.TrackJSON...)
 	if over.MaxConcurrentRuns > 0 {
 		out.MaxConcurrentRuns = over.MaxConcurrentRuns
 	}
@@ -167,6 +180,24 @@ func mergeConfigs(base Config, over rawConfig) Config {
 		out.AlertCommand = *over.AlertCommand
 	}
 	return out
+}
+
+// expandTrackJSON resolves patterns such as "src/locales/*.json" against the directory of the
+// config file that lists them. A "*" does not cross a directory.
+func expandTrackJSON(dir string, patterns []string) ([]string, error) {
+	var out []string
+	for _, pattern := range patterns {
+		matches, err := filepath.Glob(filepath.Join(dir, filepath.FromSlash(pattern)))
+		if err != nil {
+			return nil, fmt.Errorf("trackJson %q: %w", pattern, err)
+		}
+		for _, m := range matches {
+			if real, err := filepath.EvalSymlinks(m); err == nil {
+				out = append(out, real)
+			}
+		}
+	}
+	return out, nil
 }
 
 func clampRate(rate float64) float64 {
@@ -208,10 +239,13 @@ func hashConfig(cfg Config) string {
 		Exclude       []string `json:"exclude"`
 		Env           []string `json:"env"`
 		NormalizeHash bool     `json:"normalizeHash"`
+		// Left out when unset, so a repository that does not use it keeps its keys.
+		TrackJSON []string `json:"trackJson,omitempty"`
 	}{
 		Exclude:       cfg.Exclude,
 		Env:           cfg.Env,
 		NormalizeHash: cfg.NormalizeHash,
+		TrackJSON:     cfg.TrackJSON,
 	}
 	b, _ := json.Marshal(keyCfg)
 	sum := sha256.Sum256(b)

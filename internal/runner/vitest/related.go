@@ -66,7 +66,7 @@ func (s *relatedSelection) selects(repoRoot string, st *targetState) bool {
 		return false
 	}
 	for _, rel := range st.variant.Deps {
-		if s.has(filepath.Join(repoRoot, filepath.FromSlash(rel))) {
+		if s.has(filepath.Join(repoRoot, filepath.FromSlash(depFile(rel)))) {
 			return true
 		}
 	}

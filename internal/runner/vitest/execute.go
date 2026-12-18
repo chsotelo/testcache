@@ -18,7 +18,7 @@ import (
 	"github.com/chsotelo/testcache/internal/runner"
 )
 
-//go:embed assets/wrapper.config.mjs assets/coverage-setup.mjs assets/tc-reporter.mjs
+//go:embed assets/wrapper.config.mjs assets/coverage-setup.mjs assets/tc-reporter.mjs assets/worker-hooks.cjs
 var embeddedAssets embed.FS
 
 type runtimeFiles struct {
@@ -60,6 +60,8 @@ type vitestProcessResult struct {
 type missedRunResult struct {
 	exitCode int
 	ran      resultTally
+	// missing names the files Vitest was given and reported nothing about.
+	missing []string
 }
 
 func (r *Runner) executeMissed(ctx context.Context, req missedRunRequest) (missedRunResult, error) {
@@ -73,6 +75,10 @@ func (r *Runner) executeMissed(ctx context.Context, req missedRunRequest) (misse
 		return res, err
 	}
 	res.ran = tallyRunReport(proc.reportPath)
+	if req.related == nil {
+		// Vitest picks the related files itself: one it left out is not a missing result.
+		res.missing = filesWithoutResult(proc.reportPath, req.misses)
+	}
 	if req.opts.NoCache || req.parsed.NoCache {
 		logVerbose(req.env.verbose, req.opts.Stderr, "persist: 0ms (0 saved, skipped)")
 		return res, nil
@@ -186,6 +192,10 @@ func buildVitestCmd(req vitestCmdRequest) *exec.Cmd {
 		"TESTCACHE_COVERAGE_DIR="+req.covDir,
 		"TESTCACHE_REPORT_FILE="+req.reportPath,
 	)
+	if files := req.env.cfg.TrackJSONFiles; len(files) > 0 {
+		list, _ := json.Marshal(files)
+		cmd.Env = append(cmd.Env, "TESTCACHE_TRACK_JSON="+string(list))
+	}
 	if req.related != nil {
 		// wrapper.config.mjs sets test.related from it, so Vitest itself decides which of the
 		// given files import a source.
@@ -206,8 +216,9 @@ func materializeAssets(runtimeDir string) (runtimeFiles, error) {
 		{"assets/wrapper.config.mjs", "wrapper.config.mjs"},
 		{"assets/coverage-setup.mjs", "coverage-setup.mjs"},
 		{"assets/tc-reporter.mjs", "tc-reporter.mjs"},
+		{"assets/worker-hooks.cjs", "worker-hooks.cjs"},
 	}
-	var out [3]string
+	var out [4]string
 	for i, s := range specs {
 		data, err := embeddedAssets.ReadFile(s.embedPath)
 		if err != nil {

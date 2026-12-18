@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import nodeModule, { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import vm from 'node:vm';
 
 const GLOB_KEY = Symbol.for('testcache.importGlobs');
 const CONFIG_LOAD_KEY = Symbol.for('testcache.configLoad');
@@ -470,6 +471,48 @@ function createImportGlobPlugin(defaultRoot) {
   };
 }
 
+// Serves the JSON files of trackJson through worker-hooks.cjs, which notes the keys a test
+// reads. Only the module Vite itself makes from the file is replaced: if evaluating it does
+// not give back the JSON on disk, another plugin changed it, and the file stays a plain
+// dependency. Running it here is safe for the same reason it is in a worker: it is the
+// project's own build output, and it gets no globals but JSON.
+function createTrackJsonPlugin() {
+  const tracked = new Set(JSON.parse(process.env.TESTCACHE_TRACK_JSON || '[]'));
+  const NAMED_EXPORT = /^export const ([\w$]+) = /gm;
+  return {
+    name: 'testcache:track-json',
+    enforce: 'post',
+    transform(code, id) {
+      if (!id.endsWith('.json') || !path.isAbsolute(id) || !tracked.has(realpathSafe(id))) {
+        return null;
+      }
+      const file = realpathSafe(id);
+      const source = fs.readFileSync(file, 'utf8');
+      const names = Array.from(code.matchAll(NAMED_EXPORT), (m) => m[1]);
+      const body = code.replace(NAMED_EXPORT, 'const $1 = ').replace(/^export default /m, 'return ');
+      let text;
+      try {
+        text = JSON.stringify(JSON.parse(source.codePointAt(0) === 0xfeff ? source.slice(1) : source));
+        if (JSON.stringify(vm.runInNewContext(`(() => {${body}\n})()`, { JSON })) !== text) {
+          return null;
+        }
+      } catch {
+        return null;
+      }
+      return {
+        code: [
+          `const raw = JSON.parse(${JSON.stringify(text)});`,
+          "const follow = globalThis[Symbol.for('testcache.followJson')];",
+          `const json = follow ? follow(${JSON.stringify(file)}, raw) : raw;`,
+          ...names.map((name) => `export const ${name} = json[${JSON.stringify(name)}];`),
+          'export default json;',
+        ].join('\n'),
+        map: null,
+      };
+    },
+  };
+}
+
 // What the project config read from the environment, shared with the loadEnv stand-in below.
 // `quiet` is above zero while Vite's own loadEnv runs: it copies the whole environment, and
 // what counts is what the config then takes from its result.
@@ -794,6 +837,32 @@ function recordResolvedProjects() {
   };
 }
 
+// The pools that run a test file in Node, or that tc refuses by name. Any other pool is a
+// custom one: its workers may be another runtime (an edge or worker runtime, a sandbox) where
+// Node's hooks do not exist.
+const KNOWN_POOLS = new Set(['forks', 'threads', 'vmForks', 'vmThreads', 'browser', 'typescript']);
+
+// tc's setup file is taken out of every project that ends up on a custom pool, so its tests
+// run exactly as they do without tc. They are never cached (tc-reporter.mjs says why). A
+// plugin may choose the pool in its own configureVitest, as some runtime plugins do,
+// so this one has to run after all the others.
+function releaseCustomPools() {
+  return {
+    name: 'testcache:custom-pools',
+    enforce: 'post',
+    configureVitest({ project }) {
+      const config = project?.config;
+      const setupFile = process.env.TESTCACHE_SETUP_FILE;
+      if (!setupFile || typeof config?.pool !== 'string' || KNOWN_POOLS.has(config.pool)) {
+        return;
+      }
+      if (Array.isArray(config.setupFiles)) {
+        config.setupFiles = config.setupFiles.filter((file) => file !== setupFile);
+      }
+    },
+  };
+}
+
 // A root plugin does not reach an inline project unless the project says `extends: true`, and
 // Vitest 3 and 4 do not hand it the root setupFiles either. Each inline project therefore gets
 // tc's plugins and setup file itself. A project given as a path or glob is left alone: its
@@ -808,7 +877,8 @@ function instrumentProject(entry) {
   const inheritsRoot = entry.extends === true;
   const own = Array.isArray(entry.plugins) ? entry.plugins : entry.plugins ? [entry.plugins] : [];
   const added = inheritsRoot ? [] : [createImportGlobPlugin(projectRoot), recordResolvedProjects()];
-  return { ...entry, plugins: [...added, ...own] };
+  const last = inheritsRoot ? [] : [createTrackJsonPlugin(), releaseCustomPools()];
+  return { ...entry, plugins: [...added, ...own, ...last] };
 }
 
 for (const key of ['projects', 'workspace']) {
@@ -831,6 +901,6 @@ if (process.env.TESTCACHE_PASS_REPORTER_CLI !== '1') {
 
 export default defineConfig({
   ...base,
-  plugins: [createImportGlobPlugin(projectRoot), recordResolvedProjects(), ...existingPlugins],
+  plugins: [createImportGlobPlugin(projectRoot), recordResolvedProjects(), ...existingPlugins, createTrackJsonPlugin(), releaseCustomPools()],
   test: baseTest,
 });

@@ -212,6 +212,10 @@ function collectMainInputs(vitest, runtimeDir) {
 // One cache entry stands for one (project, test file). A project tc cannot represent is
 // reported with a reason and run uncached; the other projects of the same run stay cacheable.
 // A reason with no project name means nothing from the run can be told apart.
+// Pools whose workers are Node processes or threads. The vm and browser pools have their own
+// refusal below; every other name is a custom pool, which runs without tc's hooks.
+const NODE_POOLS = new Set(['', 'forks', 'threads', 'typescript']);
+
 function projectRefusal(config) {
   if (!config) {
     return 'vitest project config could not be read';
@@ -225,6 +229,9 @@ function projectRefusal(config) {
   const pool = typeof config.pool === 'string' ? config.pool : '';
   if (pool.startsWith('vm')) {
     return `vitest config uses a vm pool (${pool})`;
+  }
+  if (!NODE_POOLS.has(pool)) {
+    return `vitest config uses a custom pool (${pool}): its workers run without tc's hooks`;
   }
   if (config.isolate === false || config.poolOptions?.[pool]?.isolate === false) {
     return 'vitest config disables isolation (isolate: false)';
@@ -421,6 +428,10 @@ function readGlobalMap(name) {
   return map instanceof Map ? Object.fromEntries(map.entries()) : undefined;
 }
 
+function typecheckOnly(testModule) {
+  return testModule.task?.pool === 'typescript' || testModule.task?.meta?.typecheck === true;
+}
+
 export default class TestCacheReporter {
   constructor() {
     this.logsByTask = new Map();
@@ -478,6 +489,10 @@ export default class TestCacheReporter {
       failedTests: counts.failedTests,
       logs,
       staticImports,
+      // A *.test-d.ts file is never executed: tsc checks it, reading files tc does not see.
+      ...(typecheckOnly(testModule)
+        ? { uncacheableReason: 'it is a type test: the TypeScript compiler checks it and tc cannot see what that reads' }
+        : {}),
     });
   }
 

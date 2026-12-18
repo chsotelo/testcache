@@ -7,7 +7,6 @@ import (
 	"io"
 	"io/fs"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -23,6 +22,9 @@ type coverageFile struct {
 	FsReads           []string `json:"fsReads,omitempty"`
 	EnvReads          []string `json:"envReads,omitempty"`
 	UncacheableReason string   `json:"uncacheableReason,omitempty"`
+	// JSONReads maps a tracked JSON file to the reads made of it (see fingerprint.JoinJSONReads),
+	// or to jsonReadWhole when the worker could not or would not tell them apart.
+	JSONReads map[string][]string `json:"jsonReads,omitempty"`
 }
 
 type reportPayload struct {
@@ -58,6 +60,8 @@ type reportModule struct {
 	FailedTests   []string `json:"failedTests,omitempty"`
 	Logs          []string `json:"logs"`
 	StaticImports []string `json:"staticImports"`
+	// UncacheableReason is set for a module the reporter knows tc cannot follow.
+	UncacheableReason string `json:"uncacheableReason,omitempty"`
 }
 
 type persistResultsRequest struct {
@@ -195,10 +199,7 @@ func (b moduleBatch) persistModule(st *targetState, mod reportModule) (bool, err
 	if st.quarantined {
 		return false, nil
 	}
-	if reason := b.runReason; reason != "" || st.uncacheable != "" {
-		if reason == "" {
-			reason = st.uncacheable
-		}
+	if reason := firstReason(b.runReason, st.uncacheable, mod.UncacheableReason); reason != "" {
 		req.env.traceUnstoredPass(true)
 		_ = saveUncacheablePassedMeta(req.env, req.parsed, st, reason)
 		return false, nil
@@ -221,6 +222,15 @@ func (b moduleBatch) persistModule(st *targetState, mod reportModule) (bool, err
 	}
 	req.env.traceUnstoredPass(!cached)
 	return cached, nil
+}
+
+func firstReason(reasons ...string) string {
+	for _, r := range reasons {
+		if r != "" {
+			return r
+		}
+	}
+	return ""
 }
 
 func handleFailedModule(req persistResultsRequest, st *targetState, mod reportModule) {
@@ -280,9 +290,8 @@ func savePassedModule(req saveModuleRequest) (bool, error) {
 // was dropped in silence and explain kept answering "first run".
 func (e *runEnv) unreadableInputReason(depRes moduleDepsResult) string {
 	for _, rel := range depRes.deps {
-		abs := filepath.Join(e.proj.RepoRoot, filepath.FromSlash(rel))
-		if _, err := e.hasher.HashDependency(abs); err != nil {
-			return fmt.Sprintf("could not read a file the test depends on: %s (%v)", rel, rootCause(err))
+		if _, err := e.hashDep(rel); err != nil {
+			return fmt.Sprintf("could not read a file the test depends on: %s (%v)", depFile(rel), rootCause(err))
 		}
 	}
 	for _, g := range depRes.globs {

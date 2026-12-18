@@ -34,6 +34,8 @@ type resultTally struct {
 	files        int
 	failedFiles  int
 	skippedFiles int
+	// missingFiles were given to Vitest and are not among files: it reported nothing for them.
+	missingFiles int
 	tests        int
 	passedTests  int
 	failedTests  int
@@ -43,8 +45,8 @@ type resultTally struct {
 func (t resultTally) plus(o resultTally) resultTally {
 	return resultTally{
 		known: t.known && o.known, files: t.files + o.files, failedFiles: t.failedFiles + o.failedFiles,
-		skippedFiles: t.skippedFiles + o.skippedFiles,
-		tests:        t.tests + o.tests, passedTests: t.passedTests + o.passedTests,
+		skippedFiles: t.skippedFiles + o.skippedFiles, missingFiles: t.missingFiles + o.missingFiles,
+		tests: t.tests + o.tests, passedTests: t.passedTests + o.passedTests,
 		failedTests: t.failedTests + o.failedTests, skippedTests: t.skippedTests + o.skippedTests,
 	}
 }
@@ -75,6 +77,56 @@ func tallyRunReport(reportPath string) resultTally {
 		tally.skippedTests += mod.TestsSkipped
 	}
 	return tally
+}
+
+// filesWithoutResult returns the files handed to Vitest that its report does not mention. A
+// worker that dies, out of memory for instance, takes its file out of the report. Without a
+// report nothing is known about any file and the run summary says so on its own.
+func filesWithoutResult(reportPath string, misses []*targetState) []string {
+	data, err := os.ReadFile(reportPath)
+	if err != nil {
+		return nil
+	}
+	var report reportPayload
+	if err := json.Unmarshal(data, &report); err != nil {
+		return nil
+	}
+	reported := make(map[string]struct{}, 2*len(report.Modules))
+	for _, mod := range report.Modules {
+		abs := resolveRealPath(mod.TestPath)
+		reported[mod.ProjectName+"\x00"+abs] = struct{}{}
+		// A file whose project was not known before the run is matched by path alone.
+		reported["\x00"+abs] = struct{}{}
+	}
+	var missing []string
+	for _, st := range misses {
+		if _, ok := reported[st.project.name+"\x00"+st.absPath]; !ok {
+			missing = append(missing, st.relPath)
+		}
+	}
+	sort.Strings(missing)
+	return missing
+}
+
+const maxMissingNamed = 5
+
+// printMissingResults names the files that are in no result, so a failed run whose totals
+// show no failure explains itself.
+func printMissingResults(w io.Writer, missing []string) {
+	if len(missing) == 0 {
+		return
+	}
+	noun, owner := "files", "their"
+	if len(missing) == 1 {
+		noun, owner = "file", "its"
+	}
+	named, more := missing, ""
+	if len(named) > maxMissingNamed {
+		more = fmt.Sprintf(" and %d more", len(named)-maxMissingNamed)
+		named = named[:maxMissingNamed]
+	}
+	fmt.Fprintf(w, "tc: Vitest reported no result for %d %s (%s worker crashed or the run stopped early): %s%s\n",
+		len(missing), noun, owner, strings.Join(named, ", "), more)
 }
 
 // savedByHit is the wall-clock time a cached file saves: its share of the run that stored
@@ -123,16 +175,16 @@ func printCombinedTotals(w io.Writer, cached, ran resultTally) {
 	fmt.Fprintf(w, "\n Test Files  %s [tc total: %d cached + %d run]\n",
 		formatOutcomeCounts(outcomeCounts{
 			failed: total.failedFiles, passed: total.files - total.failedFiles - total.skippedFiles,
-			skipped: total.skippedFiles, total: total.files,
+			skipped: total.skippedFiles, missing: total.missingFiles, total: total.files + total.missingFiles,
 		}),
-		cached.files, ran.files)
+		cached.files, ran.files+ran.missingFiles)
 	fmt.Fprintf(w, "      Tests  %s [tc total]\n", formatOutcomeCounts(outcomeCounts{
 		failed: total.failedTests, passed: total.passedTests, skipped: total.skippedTests, total: total.tests,
 	}))
 }
 
 type outcomeCounts struct {
-	failed, passed, skipped, total int
+	failed, passed, skipped, missing, total int
 }
 
 // formatOutcomeCounts renders counts the way Vitest does: "1 failed | 9 passed | 2 skipped (12)".
@@ -146,6 +198,9 @@ func formatOutcomeCounts(c outcomeCounts) string {
 	}
 	if c.skipped > 0 {
 		parts = append(parts, fmt.Sprintf("%d skipped", c.skipped))
+	}
+	if c.missing > 0 {
+		parts = append(parts, fmt.Sprintf("%d without result", c.missing))
 	}
 	return fmt.Sprintf("%s (%d)", strings.Join(parts, " | "), c.total)
 }
