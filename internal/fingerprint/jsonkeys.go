@@ -11,6 +11,8 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"unicode/utf16"
+	"unicode/utf8"
 )
 
 // A test that imports a tracked JSON file depends on the keys it read, not on the whole file.
@@ -93,6 +95,11 @@ func (h *Hasher) jsonDocument(absPath string) (*jsonNode, error) {
 }
 
 func parseJSONDocument(data []byte) *jsonNode {
+	// The decoder turns bytes and escapes it cannot represent into U+FFFD, which would make
+	// different files answer a read alike. Such a file is hashed whole.
+	if !utf8.Valid(data) || hasLoneSurrogate(data) {
+		return nil
+	}
 	dec := json.NewDecoder(bytes.NewReader(bytes.TrimPrefix(data, []byte("\xef\xbb\xbf"))))
 	dec.UseNumber()
 	doc, err := parseJSONNode(dec)
@@ -179,4 +186,37 @@ func (n *jsonNode) answer(read string) (string, error) {
 	default:
 		return "", fmt.Errorf("unknown JSON read %q", read)
 	}
+}
+
+// hasLoneSurrogate reports an escape for half of a surrogate pair. JavaScript keeps it; Go
+// does not.
+func hasLoneSurrogate(data []byte) bool {
+	for i := 0; i+1 < len(data); i++ {
+		if data[i] != '\\' {
+			continue
+		}
+		r, ok := unicodeEscape(data, i)
+		if !ok {
+			i++ // Skip the escaped byte: an escaped backslash does not start an escape.
+			continue
+		}
+		i += 5
+		if !utf16.IsSurrogate(r) {
+			continue
+		}
+		low, ok := unicodeEscape(data, i+1)
+		if !ok || utf16.DecodeRune(r, low) == utf8.RuneError {
+			return true
+		}
+		i += 6
+	}
+	return false
+}
+
+func unicodeEscape(data []byte, i int) (rune, bool) {
+	if i+6 > len(data) || data[i] != '\\' || data[i+1] != 'u' {
+		return 0, false
+	}
+	n, err := strconv.ParseUint(string(data[i+2:i+6]), 16, 32)
+	return rune(n), err == nil
 }

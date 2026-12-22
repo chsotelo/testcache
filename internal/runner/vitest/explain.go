@@ -139,18 +139,35 @@ func diffBaseInputs(env *runEnv, parsed ParsedArgs, st *targetState, meta *cache
 		reasons = append(reasons, "testcache.json config changed")
 	}
 	reasons = append(reasons, diffDepSlice(env, "config/lockfile", meta.ProjectFiles, env.proj.ProjectFiles)...)
-	if !stringSlicesEqual(meta.Args, parsed.CacheableFlags) {
-		reasons = append(reasons, fmt.Sprintf("vitest flags changed (%v→%v)", meta.Args, parsed.CacheableFlags))
+	if args := env.keyArgs(parsed); !stringSlicesEqual(meta.Args, args) {
+		reasons = append(reasons, fmt.Sprintf("vitest flags changed (%v→%v)", meta.Args, args))
 	}
 	if meta.TestFileHash != st.fileHash {
 		reasons = append(reasons, fmt.Sprintf("test file changed: %s (%s→%s)", st.relPath, shortHash(meta.TestFileHash), shortHash(st.fileHash)))
 	}
-	reasons = append(reasons, diffEnvSnapshots(meta.AllowEnv, toEnvSnapshots(env.envPairs))...)
+	reasons = append(reasons, diffEnvSnapshots(meta.AllowEnv, toEnvSnapshots(env.store, env.envPairs))...)
+	return reasons
+}
+
+// diffDerivedDeps names the files that have appeared since the last pass where they take part
+// in resolving its imports.
+func diffDerivedDeps(env *runEnv, old []cache.DepHash) []string {
+	known := make(map[string]struct{}, len(old))
+	paths := make([]string, len(old))
+	for i, d := range old {
+		known[d.Path], paths[i] = struct{}{}, d.Path
+	}
+	var reasons []string
+	for _, dep := range env.derivedDeps(paths) {
+		if _, ok := known[dep]; !ok {
+			reasons = append(reasons, "new file that imports may resolve to or through: "+displayDepPath(env, dep))
+		}
+	}
 	return reasons
 }
 
 func diffDepsAndEnv(env *runEnv, meta *cache.TestFileMeta) []string {
-	var reasons []string
+	reasons := diffDerivedDeps(env, meta.LastPassDeps)
 	for _, oldDep := range meta.LastPassDeps {
 		curHash, err := env.hashDep(oldDep.Path)
 		shown := displayDepPath(env, oldDep.Path)
@@ -171,9 +188,10 @@ func diffDepsAndEnv(env *runEnv, meta *cache.TestFileMeta) []string {
 		}
 	}
 	for _, oldEnv := range meta.LastPassDynamicEnv {
-		curVal, curSet := fingerprint.LookupEnvValue(oldEnv.Key)
-		if oldEnv.Set != curSet || (curSet && oldEnv.Value != curVal) {
-			reasons = append(reasons, formatEnvChange(oldEnv.Key, formatEnvVal(oldEnv.Value, oldEnv.Set), formatEnvVal(curVal, curSet)))
+		val, set := fingerprint.LookupEnvValue(oldEnv.Key)
+		cur := toEnvSnapshots(env.store, []fingerprint.EnvPair{{Key: oldEnv.Key, Value: val, Set: set}})[0]
+		if oldEnv.Set != cur.Set || (cur.Set && oldEnv.Value != cur.Value) {
+			reasons = append(reasons, formatEnvChange(oldEnv.Key, formatEnvVal(oldEnv.Value, oldEnv.Set), formatEnvVal(cur.Value, cur.Set)))
 		}
 	}
 	reasons = append(reasons, diffGlobDeps(env, meta.LastPassGlobs)...)
@@ -225,7 +243,7 @@ func diffDepSlice(env *runEnv, label string, oldList, curList []cache.DepHash) [
 }
 
 func displayDepPath(env *runEnv, dep string) string {
-	if rel, raw := fingerprint.SplitRawDep(dep); raw {
+	if rel, kind := fingerprint.SplitDep(dep); kind != fingerprint.DepPlain {
 		return displayDepPath(env, rel)
 	}
 	repoRelPath, reads, partial := fingerprint.SplitJSONReads(dep)
@@ -282,7 +300,21 @@ func formatEnvChange(key, oldDisplay, curDisplay string) string {
 		return "the set of environment variables changed (the test lists process.env): " +
 			fingerprint.DescribeEnvNamesChange(strings.Trim(oldDisplay, `"`), strings.Trim(curDisplay, `"`))
 	}
+	// Only hashes of values are kept, so a change between two set values has nothing to show.
+	if oldDisplay != unsetEnvDisplay && curDisplay != unsetEnvDisplay && hasSecretValue(key) {
+		return fmt.Sprintf("env var changed: %s (its value)", key)
+	}
+	if hasSecretValue(key) {
+		oldDisplay, curDisplay = presence(oldDisplay), presence(curDisplay)
+	}
 	return fmt.Sprintf("env var changed: %s (%s→%s)", key, oldDisplay, curDisplay)
+}
+
+func presence(display string) string {
+	if display == unsetEnvDisplay {
+		return display
+	}
+	return "<set>"
 }
 
 func shortHash(h string) string {

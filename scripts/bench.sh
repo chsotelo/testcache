@@ -41,7 +41,8 @@ echo ""
 
 echo "--- 1. Baseline: pnpm exec vitest run $* ---"
 BASE_ERR="$TMP_BUILD_DIR/base.err"
-time_cmd_ms "$PROJECT_DIR" pnpm exec vitest run "$@" 2> >(tee "$BASE_ERR" >&2)
+# Plain Vitest: without these an installed tc would serve the baseline through its preload.
+TC_DISABLE=1 NODE_OPTIONS= time_cmd_ms "$PROJECT_DIR" pnpm exec vitest run "$@" 2> >(tee "$BASE_ERR" >&2)
 BASE_MS="$(grep '^__BENCH_MS__=' "$BASE_ERR" | tail -n 1 | cut -d= -f2)"
 
 echo ""

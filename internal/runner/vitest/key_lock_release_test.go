@@ -12,7 +12,7 @@ import (
 	"github.com/chsotelo/testcache/internal/runner"
 )
 
-// A run that fails after taking the key locks of its missed files must still free them:
+// A run that cannot start Vitest after taking the key locks of its missed files must still free them:
 // otherwise every later run in the same process waits on them forever.
 func TestKeyLocksAreReleasedWhenTheRunFails(t *testing.T) {
 	projDir, cacheDir := setupFixtureCopy(t)
@@ -26,18 +26,24 @@ func TestKeyLocksAreReleasedWhenTheRunFails(t *testing.T) {
 	}
 	writeFixtureFile(t, testFile, string(src)+"\nexport const edited = 1;\n")
 
+	// The runtime directory stays writable (tc runs plain Vitest when it is not), but one of
+	// the files the run has to place in it cannot be written.
 	runtimeDir := findStoreDir(t, cacheDir, "runtime")
-	if err := os.Chmod(runtimeDir, 0o555); err != nil {
+	wrapper := filepath.Join(runtimeDir, "wrapper.config.mjs")
+	if err := os.Remove(wrapper); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = os.Chmod(runtimeDir, 0o755) })
+	if err := os.MkdirAll(filepath.Join(wrapper, "occupied"), 0o700); err != nil {
+		t.Fatal(err)
+	}
 
 	var out, errOut strings.Builder
-	_, runErr := New().RunTests(context.Background(), runner.RunOptions{
+	code, runErr := New().RunTests(context.Background(), runner.RunOptions{
 		WorkDir: projDir, NoRevalidate: true, Stdout: &out, Stderr: &errOut,
 	})
-	if runErr == nil {
-		t.Fatalf("a read-only runtime dir must fail the run:\n%s%s", out.String(), errOut.String())
+	// tc's own failure does not break the run: plain Vitest runs it.
+	if runErr != nil || code != 0 || !strings.Contains(errOut.String(), "running plain vitest") {
+		t.Fatalf("a read-only runtime dir must fall back to plain Vitest: %d %v\n%s%s", code, runErr, out.String(), errOut.String())
 	}
 
 	keyLocks, err := filepath.Glob(filepath.Join(filepath.Dir(runtimeDir), "locks", "key-*.lock"))

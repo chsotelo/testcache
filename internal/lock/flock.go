@@ -9,6 +9,12 @@ import (
 	"time"
 )
 
+// Lock files and their directories are private to the user, like everything tc stores.
+const (
+	lockDirPerm  = 0o700
+	lockFilePerm = 0o600
+)
+
 // Guard represents an exclusive advisory file lock.
 type Guard struct {
 	file *os.File
@@ -35,34 +41,59 @@ func (g *Guard) Release() error {
 // Acquire acquires an exclusive lock on path. If the lock is held by another process,
 // onWait is called once before blocking until the lock is granted.
 func Acquire(path string, onWait func()) (*Guard, error) {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	return acquire(path, syscall.LOCK_EX, onWait)
+}
+
+// AcquireShared acquires a shared lock on path: any number of holders at once, none while
+// somebody holds the path exclusively.
+func AcquireShared(path string, onWait func()) (*Guard, error) {
+	return acquire(path, syscall.LOCK_SH, onWait)
+}
+
+// acquire retries when the file it locked is no longer the one at path: whoever removes a
+// lock file (tc gc, tc clean) holds it while doing so, and a waiter that then got the
+// removed file would exclude nobody.
+func acquire(path string, how int, onWait func()) (*Guard, error) {
+	if err := os.MkdirAll(filepath.Dir(path), lockDirPerm); err != nil {
 		return nil, fmt.Errorf("create lock dir: %w", err)
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o644)
-	if err != nil {
-		return nil, fmt.Errorf("open lock %s: %w", path, err)
-	}
-
-	if err := tryFlock(f); err == nil {
-		return &Guard{file: f}, nil
-	} else if !isWouldBlock(err) {
-		_ = f.Close()
-		return nil, fmt.Errorf("flock %s: %w", path, err)
-	}
-
-	if onWait != nil {
-		onWait()
-	}
 	for {
-		if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
-			if errors.Is(err, syscall.EINTR) {
-				continue
-			}
-			_ = f.Close()
-			return nil, fmt.Errorf("blocking flock %s: %w", path, err)
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, lockFilePerm)
+		if err != nil {
+			return nil, fmt.Errorf("open lock %s: %w", path, err)
 		}
-		return &Guard{file: f}, nil
+		if err := flockWait(f, how, &onWait); err != nil {
+			_ = f.Close()
+			return nil, fmt.Errorf("flock %s: %w", path, err)
+		}
+		if stillAt(f, path) {
+			return &Guard{file: f}, nil
+		}
+		_ = f.Close()
 	}
+}
+
+// flockWait locks f, calling onWait (once over all attempts) before it has to block.
+func flockWait(f *os.File, how int, onWait *func()) error {
+	err := flock(f, how|syscall.LOCK_NB)
+	if err == nil || !isWouldBlock(err) {
+		return err
+	}
+	if notify := *onWait; notify != nil {
+		*onWait = nil
+		notify()
+	}
+	return flock(f, how)
+}
+
+// stillAt reports whether path still names the file f was opened from.
+func stillAt(f *os.File, path string) bool {
+	held, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	current, err := os.Stat(path)
+	return err == nil && os.SameFile(held, current)
 }
 
 // AcquireSlot acquires one of maxSlots semaphore lock files in dir.
@@ -70,7 +101,7 @@ func AcquireSlot(dir, prefix string, maxSlots int, onWait func()) (*Guard, error
 	if maxSlots <= 1 {
 		return Acquire(filepath.Join(dir, prefix+"-0.lock"), onWait)
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, lockDirPerm); err != nil {
 		return nil, fmt.Errorf("create semaphore dir: %w", err)
 	}
 
@@ -97,31 +128,35 @@ func AcquireSlot(dir, prefix string, maxSlots int, onWait func()) (*Guard, error
 // TryAcquire attempts to acquire an exclusive non-blocking lock on path.
 // It returns (guard, true, nil) on success, or (nil, false, nil) if held elsewhere.
 func TryAcquire(path string) (*Guard, bool, error) {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), lockDirPerm); err != nil {
 		return nil, false, fmt.Errorf("create lock dir: %w", err)
 	}
 	return tryAcquire(path)
 }
 
 func tryAcquire(path string) (*Guard, bool, error) {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o644)
-	if err != nil {
-		return nil, false, fmt.Errorf("open lock %s: %w", path, err)
-	}
-	if err := tryFlock(f); err == nil {
-		return &Guard{file: f}, true, nil
-	} else if isWouldBlock(err) {
+	for {
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, lockFilePerm)
+		if err != nil {
+			return nil, false, fmt.Errorf("open lock %s: %w", path, err)
+		}
+		if err := flock(f, syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+			_ = f.Close()
+			if isWouldBlock(err) {
+				return nil, false, nil
+			}
+			return nil, false, fmt.Errorf("try flock %s: %w", path, err)
+		}
+		if stillAt(f, path) {
+			return &Guard{file: f}, true, nil
+		}
 		_ = f.Close()
-		return nil, false, nil
-	} else {
-		_ = f.Close()
-		return nil, false, fmt.Errorf("try flock %s: %w", path, err)
 	}
 }
 
-func tryFlock(f *os.File) error {
+func flock(f *os.File, how int) error {
 	for {
-		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		err := syscall.Flock(int(f.Fd()), how)
 		if errors.Is(err, syscall.EINTR) {
 			continue
 		}

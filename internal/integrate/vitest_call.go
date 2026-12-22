@@ -26,6 +26,9 @@ type vitestCall struct {
 	args []shellWord
 	// impliedRun is true for `rtk vitest`, which always runs once.
 	impliedRun bool
+	// scriptFirst is true for `pnpm vitest` and `yarn vitest`, which run a package script
+	// named "vitest" before they look for the binary.
+	scriptFirst bool
 	// viaRtk is true when the command goes through rtk (`rtk proxy ...`, `rtk vitest`).
 	viaRtk bool
 }
@@ -40,6 +43,12 @@ func launcherForms() [][]string {
 		{"pnpm", vitest},
 		{"yarn", vitest},
 	}
+}
+
+// isScriptFirst reports whether the launcher form is a package manager shorthand, such as
+// `pnpm vitest`, that prefers a package script over the binary.
+func isScriptFirst(form []string) bool {
+	return len(form) == 2 && (form[0] == "pnpm" || form[0] == "yarn")
 }
 
 // isAssignment reports whether the word is a NAME=value environment assignment.
@@ -78,6 +87,7 @@ func findVitestCall(words []shellWord) (vitestCall, bool) {
 	}
 	for _, form := range launcherForms() {
 		if hasWordsAt(words, i, form) {
+			call.scriptFirst = isScriptFirst(form)
 			return fillVitestCall(call, words, i, len(form)), true
 		}
 	}
@@ -116,7 +126,8 @@ func isLocalBinPath(text string) bool {
 }
 
 // isSingleRun reports whether the call runs the tests once and exits: `vitest run ...` or
-// `vitest --run ...`, and nothing that turns it into watch, UI or another subcommand.
+// `vitest --run ...`, and nothing that turns it into watch, UI or another subcommand. A
+// command that would watch on a terminal is never taken over.
 func (c vitestCall) isSingleRun() bool {
 	hasRun := c.impliedRun
 	for i, arg := range c.args {
@@ -129,11 +140,20 @@ func (c vitestCall) isSingleRun() bool {
 			return false
 		case i == 0 && isOtherSubcommand(arg.text):
 			return false
+		// Vitest reads a subcommand even after flags (`vitest --run dev`); after `run` the
+		// same word is only a filter.
+		case i > 0 && isWatchSubcommand(arg.text) && c.args[0].text != string(wordRun):
+			return false
 		case (i == 0 && arg.text == string(wordRun)) || arg.text == string(wordRunFlag):
 			hasRun = true
 		}
 	}
 	return hasRun
+}
+
+// isWatchSubcommand reports whether the word is a subcommand that starts watch mode.
+func isWatchSubcommand(text string) bool {
+	return text == "watch" || text == "dev"
 }
 
 // isOtherSubcommand reports whether the first argument selects a Vitest subcommand other than run.

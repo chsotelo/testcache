@@ -35,6 +35,9 @@ type lexFrame struct {
 	isCtrl     bool
 	isBlockHdr bool
 	isBlock    bool
+	// isStmt marks a brace opened where only a block can stand, not a value.
+	isStmt     bool
+	isFor      bool
 	tagName    string
 	returnMode lexMode
 }
@@ -50,6 +53,9 @@ type jsLexer struct {
 	prevTok   tokKind
 	stmtHdr   string
 	errReason string
+	// doubt says the last token does not settle whether what follows is an operand or an
+	// operator; see js_ambiguity.go.
+	doubt bool
 	// lineStarts are the output offsets of the words that open a top-level line.
 	lineStarts []int
 }
@@ -103,6 +109,9 @@ func (l *jsLexer) stepCode() {
 		return
 	}
 	b := l.src[l.pos]
+	if l.rejectUnsupported(b) {
+		return
+	}
 	if b == '/' && l.stepSlash() {
 		return
 	}
@@ -114,7 +123,7 @@ func (l *jsLexer) stepCode() {
 		l.scanTemplateFrom(l.pos, true)
 		return
 	}
-	if b == '<' && l.canJSX && l.prevTok != tokExprEnd && l.stepMaybeJSX() {
+	if b == '<' && l.canJSX && l.stepLessThan() {
 		return
 	}
 	if l.stepDelimiter(b) {
@@ -152,6 +161,10 @@ func (l *jsLexer) stepSlash() bool {
 			return true
 		}
 	}
+	if l.ambiguousSlash() {
+		l.fail("cannot tell a regular expression from a division")
+		return true
+	}
 	if l.prevTok == tokExprEnd {
 		end := l.pos + 1
 		if end < len(l.src) && l.src[end] == '=' {
@@ -183,6 +196,7 @@ func (l *jsLexer) emitCodeTok(tok []byte, kind tokKind, hdr string) {
 	l.trivia.emit(&l.out, tok, false)
 	l.prevTok = kind
 	l.stmtHdr = hdr
+	l.doubt = false
 }
 
 func (l *jsLexer) stepString(quote byte) {
@@ -231,6 +245,7 @@ func (l *jsLexer) stepDelimiter(b byte) bool {
 			kind:       frameParen,
 			isCtrl:     isCtrlHeaderWord(l.stmtHdr),
 			isBlockHdr: l.stmtHdr == "switch" || l.stmtHdr == "catch",
+			isFor:      l.stmtHdr == "for" || l.stmtHdr == "for-await",
 		})
 		l.emitCodeTok(l.src[l.pos:l.pos+1], tokExprOp, "")
 		l.pos++
@@ -253,7 +268,7 @@ func (l *jsLexer) stepDelimiter(b byte) bool {
 		return true
 	case '{':
 		isBlk := l.prevTok == tokStart || l.prevTok == tokExprEnd
-		l.stack = append(l.stack, lexFrame{kind: frameBrace, isBlock: isBlk})
+		l.stack = append(l.stack, lexFrame{kind: frameBrace, isBlock: isBlk, isStmt: l.prevTok == tokStart})
 		l.emitCodeTok(l.src[l.pos:l.pos+1], tokStart, "")
 		l.pos++
 		return true
@@ -293,6 +308,8 @@ func (l *jsLexer) closeBrace() bool {
 			nextKind = tokStart
 		}
 		l.emitCodeTok(l.src[l.pos:l.pos+1], nextKind, "")
+		// After a statement block comes a statement. Any other "}" may end a value.
+		l.doubt = !top.isStmt
 		l.pos++
 	case frameTemplateExpr:
 		l.stack = l.stack[:len(l.stack)-1]
@@ -302,6 +319,7 @@ func (l *jsLexer) closeBrace() bool {
 		l.trivia.emit(&l.out, l.src[l.pos:l.pos+1], false)
 		l.mode = top.returnMode
 		l.stmtHdr = ""
+		l.doubt = false
 		l.pos++
 	default:
 		l.fail("mismatched closing brace")

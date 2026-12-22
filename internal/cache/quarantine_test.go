@@ -1,6 +1,7 @@
 package cache
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -71,12 +72,19 @@ func TestStoreQuarantineLifecycleAndDeleteEntry(t *testing.T) {
 		t.Fatalf("unexpected remaining quarantine: %+v err=%v", list2, err)
 	}
 
-	// Corrupt quarantine file recovers cleanly.
-	if err := os.WriteFile(filepath.Join(store.RepoDir, fileQuarantineName), []byte("{corrupt"), 0o644); err != nil {
+	// A corrupt quarantine file is reported and set aside, not silently dropped.
+	path := filepath.Join(store.RepoDir, fileQuarantineName)
+	if err := os.WriteFile(path, []byte("{corrupt"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	listCorrupt, err := store.LoadQuarantine()
-	if err != nil || len(listCorrupt) != 0 {
-		t.Fatalf("expected empty list on corrupt quarantine, got %+v err=%v", listCorrupt, err)
+	if _, err := store.LoadQuarantine(); !errors.Is(err, ErrQuarantineCorrupt) {
+		t.Fatalf("expected ErrQuarantineCorrupt, got %v", err)
+	}
+	if data, err := os.ReadFile(path + corruptSuffix); err != nil || string(data) != "{corrupt" {
+		t.Fatalf("corrupt list not kept aside: %q %v", data, err)
+	}
+	listAfter, err := store.LoadQuarantine()
+	if err != nil || len(listAfter) != 0 {
+		t.Fatalf("expected empty list once set aside, got %+v err=%v", listAfter, err)
 	}
 }

@@ -1,5 +1,7 @@
 package fingerprint
 
+import "bytes"
+
 func (l *jsLexer) stepMaybeJSX() bool {
 	res := tryParseJSXStart(l.src, l.pos)
 	switch res.kind {
@@ -68,6 +70,7 @@ func (l *jsLexer) stepJSXTag() {
 		l.mode = modeCode
 		l.prevTok = tokStart
 		l.stmtHdr = ""
+		l.doubt = false
 		l.pos++
 		return
 	}
@@ -133,7 +136,7 @@ func (l *jsLexer) stepJSXAttrString(quote byte) {
 }
 
 func (l *jsLexer) stepJSXChildren() {
-	if next, hasNL, ok := matchJSWhitespace(l.src, l.pos); ok {
+	if next, hasNL, ok := matchJSXTextWhitespace(l.src, l.pos); ok {
 		l.trivia.addWhitespace(l.src[l.pos:next], hasNL)
 		l.pos = next
 		return
@@ -148,6 +151,7 @@ func (l *jsLexer) stepJSXChildren() {
 		l.mode = modeCode
 		l.prevTok = tokStart
 		l.stmtHdr = ""
+		l.doubt = false
 		l.pos++
 		return
 	}
@@ -160,6 +164,12 @@ func (l *jsLexer) stepJSXChildren() {
 		return
 	}
 	end := scanJSXTextEnd(l.src, l.pos)
+	// ">" and "}" are not valid JSX text. A compiler that lets one through would make the
+	// text look like a tag or an expression to skipCommentOnlyJSXChild.
+	if bytes.ContainsAny(l.src[l.pos:end], ">}") {
+		l.fail("'>' or '}' in jsx text")
+		return
+	}
 	l.trivia.emit(&l.out, l.src[l.pos:end], false)
 	l.pos = end
 }
@@ -176,7 +186,7 @@ func (l *jsLexer) skipCommentOnlyJSXChild() bool {
 	if !ok {
 		return false
 	}
-	next, nl, ok := matchJSWhitespace(l.src, end)
+	next, nl, ok := matchJSXTextWhitespace(l.src, end)
 	if !ok || !nl {
 		return false
 	}
@@ -320,5 +330,6 @@ func (l *jsLexer) restoreAfterJSXElem(retMode lexMode) {
 	if retMode == modeCode {
 		l.prevTok = tokExprEnd
 		l.stmtHdr = ""
+		l.doubt = false
 	}
 }

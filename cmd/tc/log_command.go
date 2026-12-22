@@ -15,19 +15,21 @@ import (
 
 const (
 	flagAnomalies  cliFlag = "--anomalies"
+	flagErrors     cliFlag = "--errors"
 	flagRepo       cliFlag = "--repo"
 	flagJSON       cliFlag = "--json"
 	flagCount      cliFlag = "-n"
 	flagRun        cliFlag = "--run"
 	defaultLogRuns         = 20
 	shortRunIDLen          = 8
-	logUsage               = "Usage: tc log [-n <runs>] [--anomalies] [--repo <path>] [--json] [--run <id>]"
+	logUsage               = "Usage: tc log [-n <runs>] [--anomalies] [--errors] [--repo <path>] [--json] [--run <id>]"
 )
 
 // logQuery is the parsed `tc log` command line.
 type logQuery struct {
 	limit         int
 	onlyAnomalies bool
+	onlyErrors    bool
 	repoPath      string
 	rawJSON       bool
 	showHelp      bool
@@ -44,6 +46,8 @@ func parseLogArgs(args []string) (logQuery, error) {
 			q.showHelp = true
 		case arg == string(flagAnomalies):
 			q.onlyAnomalies = true
+		case arg == string(flagErrors):
+			q.onlyErrors = true
 		case arg == string(flagJSON):
 			q.rawJSON = true
 		case arg == string(flagRepo) || arg == string(flagCount) || arg == string(flagRun):
@@ -131,6 +135,9 @@ func selectLoggedRuns(runs []runlog.LoggedRun, q logQuery, repoRoot string) []ru
 	var out []runlog.LoggedRun
 	for _, r := range runs {
 		if q.onlyAnomalies && len(r.Record.Anomalies) == 0 {
+			continue
+		}
+		if q.onlyErrors && !r.Record.Failed() {
 			continue
 		}
 		if repoRoot != "" && r.Record.RepoRoot != repoRoot {

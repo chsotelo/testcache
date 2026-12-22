@@ -77,7 +77,8 @@ func TestVitestSpawnedProcessUncacheable(t *testing.T) {
 	// execSync test must never be cached across repeated runs, and explain must report why.
 	assertRunOutcome(t, projDir, string(targetSpawnTest), runExpectation{summarySubstr: summaryOneRun})
 	assertRunOutcome(t, projDir, string(targetSpawnTest), runExpectation{summarySubstr: summaryOneRun})
-	assertExplainContains(t, projDir, string(targetSpawnTest), `spawned a process: node -e "process.stdout.write('x')"`)
+	// The program alone: the arguments can hold secrets and are not stored.
+	assertExplainContains(t, projDir, string(targetSpawnTest), "spawned a process: node")
 
 	// worker_threads Worker must also be marked uncacheable.
 	workerTest := filepath.Join(projDir, "tests", "worker.test.ts")

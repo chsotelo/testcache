@@ -17,6 +17,7 @@ type GitState struct {
 	mu            sync.RWMutex
 	RepoRoot      string
 	TrackedBlobs  map[string]string
+	TrackedLinks  []string
 	DirtyExact    map[string]struct{}
 	DirtyPrefixes []string
 	// LoadedAt is taken before git is asked: a file changed later can still look clean here.
@@ -54,20 +55,27 @@ func LoadGitState(repoRoot string) *GitState {
 	}
 	loadedAt := time.Now()
 	var (
-		lsOut     []byte
-		statusOut []byte
-		lsErr     error
-		statusErr error
-		wg        sync.WaitGroup
+		lsOut      []byte
+		statusOut  []byte
+		lsErr      error
+		statusErr  error
+		conversion conversionSettings
+		wg         sync.WaitGroup
 	)
-	wg.Add(2)
+	wg.Add(3)
 	go func() {
 		defer wg.Done()
-		lsOut, lsErr = exec.Command("git", "-C", repoRoot, "ls-files", "-s", "-z").Output()
+		// -v tags the files git no longer checks: "S" skip-worktree, lower case
+		// assume-unchanged.
+		lsOut, lsErr = exec.Command("git", "-C", repoRoot, "ls-files", "-s", "-v", "-z").Output()
 	}()
 	go func() {
 		defer wg.Done()
 		statusOut, statusErr = exec.Command("git", "-C", repoRoot, "status", "--porcelain", "-z").Output()
+	}()
+	go func() {
+		defer wg.Done()
+		conversion = loadConversionSettings(repoRoot)
 	}()
 	wg.Wait()
 
@@ -75,10 +83,16 @@ func LoadGitState(repoRoot string) *GitState {
 		return nil
 	}
 	exact, prefixes := ParseStatusPorcelainZ(statusOut)
+	blobs := ParseLsFilesZ(lsOut)
+	// Where git converts content, a file it calls unmodified need not hold its blob's bytes.
+	if conversion.converts(repoRoot, blobs, exact) {
+		blobs = map[string]string{}
+	}
 	return &GitState{
 		LoadedAt:      loadedAt,
 		RepoRoot:      repoRoot,
-		TrackedBlobs:  ParseLsFilesZ(lsOut),
+		TrackedBlobs:  blobs,
+		TrackedLinks:  parseTrackedLinks(lsOut),
 		DirtyExact:    exact,
 		DirtyPrefixes: prefixes,
 	}
@@ -110,7 +124,9 @@ func (g *GitState) CleanBlobHash(relSlashPath string) (string, bool) {
 	return blob, ok
 }
 
-// ParseLsFilesZ parses `git ls-files -s -z` output into a map of slash path -> blob SHA.
+// ParseLsFilesZ parses `git ls-files -s [-v] -z` output into a map of slash path -> blob SHA.
+// It leaves out what a blob does not stand for: symbolic links, submodules, and files git
+// was told not to check.
 func ParseLsFilesZ(data []byte) map[string]string {
 	blobs := make(map[string]string)
 	for _, rec := range bytes.Split(data, []byte{0}) {
@@ -122,7 +138,13 @@ func ParseLsFilesZ(data []byte) map[string]string {
 			continue
 		}
 		meta := strings.Fields(string(rec[:tab]))
-		if len(meta) < 2 {
+		if len(meta) == 4 {
+			if meta[0] != "H" {
+				continue
+			}
+			meta = meta[1:]
+		}
+		if len(meta) < 2 || (meta[0] != "100644" && meta[0] != "100755") {
 			continue
 		}
 		relPath := filepath.ToSlash(string(rec[tab+1:]))

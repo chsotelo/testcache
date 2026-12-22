@@ -1,6 +1,7 @@
 package config
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -21,6 +22,9 @@ const (
 	DefaultMaxCacheBytes int64 = 1 << 30
 	// DefaultMaxAgeDays expires unused cache entries after 30 days by default.
 	DefaultMaxAgeDays = 30
+	// maxMaxAgeDays is the largest age honoured: far beyond any use, far below what a
+	// time.Duration holds.
+	maxMaxAgeDays = 100_000
 	// DefaultNormalizeHash enables comment-insensitive source hashing by default.
 	DefaultNormalizeHash = true
 	// DefaultRevalidateRate sets the probability of re-running a cache hit to detect flakiness.
@@ -51,6 +55,11 @@ type Config struct {
 	// in the config files. TrackJSONFiles is what those patterns match on disk, absolute.
 	TrackJSON      []string `json:"trackJson"`
 	TrackJSONFiles []string `json:"-"`
+	// Warnings lists what the config files say that tc ignores, for the caller to show.
+	Warnings []string `json:"-"`
+	// PartialReports keeps caching runs whose report a machine reads, which then lists only
+	// the files that ran.
+	PartialReports bool `json:"partialReports"`
 }
 
 type rawConfig struct {
@@ -59,11 +68,13 @@ type rawConfig struct {
 	Env               []string `json:"env"`
 	MaxConcurrentRuns int      `json:"maxConcurrentRuns"`
 	MaxWorkers        int      `json:"maxWorkers"`
-	MaxCacheBytes     int64    `json:"maxCacheBytes"`
-	MaxAgeDays        int      `json:"maxAgeDays"`
+	MaxCacheBytes     clamped  `json:"maxCacheBytes"`
+	MaxAgeDays        clamped  `json:"maxAgeDays"`
 	NormalizeHash     *bool    `json:"normalizeHash"`
 	RevalidateRate    *float64 `json:"revalidateRate"`
 	AlertCommand      *string  `json:"alertCommand"`
+	warnings          []string
+	PartialReports    *bool `json:"partialReports"`
 }
 
 // IsDisabled reports whether TC_DISABLE asks tc to step aside (any value except empty and "0").
@@ -112,6 +123,10 @@ func Load(repoRoot, projectRoot string) (Config, string, error) {
 		}
 		if loaded != nil {
 			cfg = mergeConfigs(cfg, *loaded)
+			cfg.Warnings = append(cfg.Warnings, loaded.warnings...)
+			if err := validateGlobs(loaded.Exclude); err != nil {
+				return Config{}, "", fmt.Errorf("parse config %s: exclude %w", p, err)
+			}
 			files, err := expandTrackJSON(filepath.Dir(p), loaded.TrackJSON)
 			if err != nil {
 				return Config{}, "", fmt.Errorf("parse config %s: %w", p, err)
@@ -130,7 +145,7 @@ func Load(repoRoot, projectRoot string) (Config, string, error) {
 // UserConfigDir returns ~/.config/testcache unless TESTCACHE_CONFIG_DIR is set.
 func UserConfigDir() (string, error) {
 	if v := os.Getenv("TESTCACHE_CONFIG_DIR"); v != "" {
-		return v, nil
+		return absDir("TESTCACHE_CONFIG_DIR", v)
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -142,7 +157,7 @@ func UserConfigDir() (string, error) {
 // CacheBaseDir returns ~/.cache/testcache unless TESTCACHE_DIR is set.
 func CacheBaseDir() (string, error) {
 	if v := os.Getenv("TESTCACHE_DIR"); v != "" {
-		return v, nil
+		return absDir("TESTCACHE_DIR", v)
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -150,6 +165,20 @@ func CacheBaseDir() (string, error) {
 	}
 	return filepath.Join(home, ".cache", "testcache"), nil
 }
+
+// absDir makes a directory taken from the environment absolute. tc never changes its working
+// directory, but the Vitest it starts runs in the project root: a relative value would name
+// one directory here and another there.
+func absDir(name, value string) (string, error) {
+	abs, err := filepath.Abs(value)
+	if err != nil {
+		return "", fmt.Errorf("resolve %s: %w", name, err)
+	}
+	return abs, nil
+}
+
+// utf8BOM is the byte order mark some editors, mostly on Windows, start a file with.
+var utf8BOM = []byte{0xEF, 0xBB, 0xBF}
 
 func readConfigFile(path string) (*rawConfig, error) {
 	data, err := os.ReadFile(path)
@@ -159,10 +188,12 @@ func readConfigFile(path string) (*rawConfig, error) {
 		}
 		return nil, fmt.Errorf("read config %s: %w", path, err)
 	}
+	data = bytes.TrimPrefix(data, utf8BOM)
 	var c rawConfig
 	if err := json.Unmarshal(data, &c); err != nil {
 		return nil, fmt.Errorf("parse config %s: %w", path, err)
 	}
+	c.warnings = unknownKeyWarnings(path, data)
 	return &c, nil
 }
 
@@ -178,16 +209,20 @@ func mergeConfigs(base Config, over rawConfig) Config {
 		out.MaxWorkers = over.MaxWorkers
 	}
 	if over.MaxCacheBytes > 0 {
-		out.MaxCacheBytes = over.MaxCacheBytes
+		out.MaxCacheBytes = int64(over.MaxCacheBytes)
 	}
 	if over.MaxAgeDays > 0 {
-		out.MaxAgeDays = over.MaxAgeDays
+		// Bounded so the age in nanoseconds does not overflow into minutes.
+		out.MaxAgeDays = int(min(over.MaxAgeDays, maxMaxAgeDays))
 	}
 	if over.NormalizeHash != nil {
 		out.NormalizeHash = *over.NormalizeHash
 	}
 	if over.RevalidateRate != nil {
 		out.RevalidateRate = clampRate(*over.RevalidateRate)
+	}
+	if over.PartialReports != nil {
+		out.PartialReports = *over.PartialReports
 	}
 	if over.AlertCommand != nil {
 		out.AlertCommand = *over.AlertCommand
@@ -200,7 +235,7 @@ func mergeConfigs(base Config, over rawConfig) Config {
 func expandTrackJSON(dir string, patterns []string) ([]string, error) {
 	var out []string
 	for _, pattern := range patterns {
-		matches, err := filepath.Glob(filepath.Join(dir, filepath.FromSlash(pattern)))
+		matches, err := globFiles(dir, pattern)
 		if err != nil {
 			return nil, fmt.Errorf("trackJson %q: %w", pattern, err)
 		}
@@ -209,6 +244,23 @@ func expandTrackJSON(dir string, patterns []string) ([]string, error) {
 				out = append(out, real)
 			}
 		}
+	}
+	return out, nil
+}
+
+// globFiles is filepath.Glob for a pattern that may hold {a,b} alternatives.
+func globFiles(dir, pattern string) ([]string, error) {
+	alternatives, err := expandBraces(pattern)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, alt := range alternatives {
+		matches, err := filepath.Glob(filepath.Join(dir, filepath.FromSlash(alt)))
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, matches...)
 	}
 	return out, nil
 }

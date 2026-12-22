@@ -64,42 +64,51 @@ func TestOracleHelper(t *testing.T) {
 }
 
 func TestNormalizationOracle(t *testing.T) {
-	nodeBin, err := exec.LookPath("node")
-	if err != nil {
-		t.Skip("node binary not found; skipping oracle test")
+	root := oracleRepoRoot(t)
+	corpora := []string{
+		filepath.Join(root, "testdata", "fixture-vitest"),
+		filepath.Join(root, "testdata", "oracle-corpus"),
 	}
-	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if corpus := strings.TrimSpace(os.Getenv(envOracleCorpus)); corpus != "" {
+		corpora = filepath.SplitList(corpus)
+	}
+	runOracle(t, root, corpora)
+}
+
+// oracleRepoRoot returns the repository root, or skips where the oracle cannot run.
+func oracleRepoRoot(t *testing.T) string {
+	t.Helper()
+	root, err := filepath.Abs(filepath.Join("..", ".."))
 	if err != nil {
 		t.Fatal(err)
 	}
-	viteEntry := filepath.Join(repoRoot, "testdata", "fixture-vitest", "node_modules", "vite", "dist", "node", "index.js")
+	viteEntry := filepath.Join(root, "testdata", "fixture-vitest", "node_modules", "vite", "dist", "node", "index.js")
 	if _, err := os.Stat(viteEntry); err != nil {
 		t.Skipf("fixture node_modules/vite missing (%v); skipping oracle test", err)
+	}
+	return root
+}
+
+// runOracle requires that no two variants of a corpus file share a hash and compile
+// differently.
+func runOracle(t *testing.T, root string, corpora []string) {
+	t.Helper()
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node binary not found; skipping oracle test")
 	}
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	args := []string{
-		filepath.Join(repoRoot, "scripts", "oracle.mjs"),
-		"--hasher", exe,
-	}
-	if corpus := strings.TrimSpace(os.Getenv(envOracleCorpus)); corpus != "" {
-		for _, p := range filepath.SplitList(corpus) {
-			if p != "" {
-				args = append(args, "--corpus", p)
-			}
+	args := []string{filepath.Join(root, "scripts", "oracle.mjs"), "--hasher", exe}
+	for _, p := range corpora {
+		if p != "" {
+			args = append(args, "--corpus", p)
 		}
-	} else {
-		args = append(args,
-			"--corpus", filepath.Join(repoRoot, "testdata", "fixture-vitest"),
-			"--corpus", filepath.Join(repoRoot, "testdata", "oracle-corpus"),
-		)
 	}
-
 	cmd := exec.Command(nodeBin, args...)
-	cmd.Dir = repoRoot
+	cmd.Dir = root
 	out, err := cmd.CombinedOutput()
 	output := string(out)
 	t.Log(strings.TrimSpace(output))

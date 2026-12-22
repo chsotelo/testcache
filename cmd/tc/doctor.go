@@ -90,23 +90,6 @@ func checkDisableSwitch(scene doctorScene) doctorCheck {
 	return doctorCheck{doctorOK, name, "not set"}
 }
 
-// checkScriptShell covers `pnpm test` / `npm test`: the script shell must point at a tc-shell
-// that exists, or every package script fails.
-func checkScriptShell(scene doctorScene) doctorCheck {
-	const name = "script shell"
-	shell := scene.getenv(envScriptShellPnpmRT)
-	if shell == "" {
-		shell = scene.getenv(envScriptShellNpmRT)
-	}
-	if shell == "" {
-		return doctorCheck{doctorWarn, name, notActiveInShell}
-	}
-	if _, err := os.Stat(shell); err != nil {
-		return doctorCheck{doctorFail, name, fmt.Sprintf("%s is configured but missing: every package script fails; %s", shell, rerunInstaller)}
-	}
-	return doctorCheck{doctorOK, name, shell}
-}
-
 // checkNodePreloadFile compares the installed preload with the one this binary carries.
 func checkNodePreloadFile(scene doctorScene) doctorCheck {
 	const name = "node preload file"
@@ -126,6 +109,9 @@ func checkNodePreloadFile(scene doctorScene) doctorCheck {
 func checkNodePreloadActive(scene doctorScene) doctorCheck {
 	const name = "node preload"
 	options := scene.getenv(integrate.EnvNodeOptions)
+	if missing := findMissingPreload(options); missing != "" {
+		return doctorCheck{doctorFail, name, fmt.Sprintf("NODE_OPTIONS loads %s, which is missing: every Node process fails; %s", missing, rerunInstaller)}
+	}
 	path := integrate.NodePreloadPath(scene.tcBinary)
 	if named := scene.getenv(integrate.EnvNodePreloadPath); named != "" {
 		path = named
@@ -133,10 +119,27 @@ func checkNodePreloadActive(scene doctorScene) doctorCheck {
 	if !strings.Contains(options, path) {
 		return doctorCheck{doctorWarn, name, "NODE_OPTIONS does not load it: " + notActiveInShell}
 	}
-	if _, err := os.Stat(path); err != nil {
-		return doctorCheck{doctorFail, name, fmt.Sprintf("NODE_OPTIONS loads %s, which is missing: every Node process fails; %s", path, rerunInstaller)}
-	}
 	return doctorCheck{doctorOK, name, "NODE_OPTIONS loads " + path}
+}
+
+// findMissingPreload returns a tc preload that NODE_OPTIONS requires and that does not exist,
+// wherever it was installed, or "".
+func findMissingPreload(options string) string {
+	words := strings.Fields(options)
+	for i, word := range words {
+		path, inline := strings.CutPrefix(word, "--require=")
+		if (word == "--require" || word == "-r") && i+1 < len(words) {
+			path, inline = words[i+1], true
+		}
+		path = strings.Trim(path, `"'`)
+		if !inline || filepath.Base(path) != integrate.NodePreloadFile {
+			continue
+		}
+		if _, err := os.Stat(path); err != nil {
+			return path
+		}
+	}
+	return ""
 }
 
 // checkNodePreloadErrors surfaces the runs the preload could not hand to tc.
@@ -172,14 +175,14 @@ func checkRunLog(scene doctorScene) doctorCheck {
 	failed, byInvoker := 0, map[runlog.Invoker]int{}
 	for _, r := range runs {
 		byInvoker[r.Record.InvokedBy]++
-		if r.Record.Error != "" || r.Record.HasAnomaly(runlog.AnomalyInternalError) {
+		if r.Record.Failed() {
 			failed++
 		}
 	}
 	last := runs[len(runs)-1].Record
 	detail := fmt.Sprintf("last run %s via %s; last %d runs: %s", last.Time, last.InvokedBy, len(runs), formatInvokerCounts(byInvoker))
 	if failed > 0 {
-		return doctorCheck{doctorWarn, name, fmt.Sprintf("%s; %d with a tc error (see `tc log --anomalies`)", detail, failed)}
+		return doctorCheck{doctorWarn, name, fmt.Sprintf("%s; %d with a tc error (see `tc log --errors`)", detail, failed)}
 	}
 	return doctorCheck{doctorOK, name, detail}
 }

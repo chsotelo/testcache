@@ -27,7 +27,7 @@ export default defineConfig({
 // tc injected its hooks into every pool. In a runtime that is not Node they threw, and a
 // suite that passes with plain Vitest failed under tc.
 func TestVitestCustomPoolRunsWithoutHooksAndIsNotCached(t *testing.T) {
-	if fixtureDirName() == "fixture-vitest3" {
+	if fixtureMajor() == 3 {
 		t.Skip("Vitest 3 takes a custom pool as a module path, not as a pool runner")
 	}
 	projDir, _ := setupFixtureCopy(t)

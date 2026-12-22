@@ -4,9 +4,11 @@ import (
 	"crypto/sha1" //nolint:gosec // Vitest's shard order, not a security boundary.
 	"encoding/hex"
 	"fmt"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf16"
 )
 
 // shardSpec is `--shard <index>/<count>`: run the index-th of count parts of the selected files.
@@ -60,10 +62,10 @@ func ownedByShard(items []shardItem, s shardSpec, vitestVersion string) (owned [
 		if root == "" {
 			root = it.file
 		}
-		sum := sha1.Sum([]byte("/" + relSlashPath(root, it.file))) //nolint:gosec // see import.
+		sum := sha1.Sum([]byte(shardPath(root, it.file))) //nolint:gosec // see import.
 		all = append(all, keyed{item: it, hash: hex.EncodeToString(sum[:])})
 	}
-	sort.Slice(all, func(i, j int) bool { return all[i].hash < all[j].hash })
+	sort.SliceStable(all, func(i, j int) bool { return all[i].hash < all[j].hash })
 	start, end := shardRange(len(all), s, vitestMajor(vitestVersion))
 	for _, k := range all[start:end] {
 		owned = append(owned, k.item)
@@ -96,15 +98,26 @@ func vitestMajor(version string) int {
 }
 
 // applyShard keeps the selected pairs that belong to the shard. Pairs outside it are neither
-// replayed nor run here: another shard owns them. A project whose root is already known is
-// hashed from that root, which is what Vitest's sequencer hashes.
-func applyShard(disc DiscoveryResult, projRoot string, s shardSpec, vitestVersion string, scope projectScope) DiscoveryResult {
+// replayed nor run here: another shard owns them. Every path is hashed from the root
+// config's root, whatever project it belongs to, which is what Vitest's sequencer does.
+func applyShard(disc DiscoveryResult, req DiscoverRequest, scope *discoveryScope) DiscoveryResult {
+	root := req.Env.proj.ProjectRoot
+	if scope != nil {
+		root = joinRepoPath(req.Env.proj.RepoRoot, scope.Root)
+	}
 	all := append(append([]discoveredTarget(nil), disc.Cacheable...), disc.ExcludedByTC...)
+	// Two projects that run one file hash alike: a fixed input order makes every shard agree.
+	sort.Slice(all, func(i, j int) bool {
+		if all[i].ProjectName != all[j].ProjectName {
+			return all[i].ProjectName < all[j].ProjectName
+		}
+		return all[i].File < all[j].File
+	})
 	items := make([]shardItem, len(all))
 	for i, t := range all {
-		items[i] = shardItem{file: t.File, projRoot: shardRoot(projRoot, t.ProjectName, scope), project: t.ProjectName}
+		items[i] = shardItem{file: t.File, projRoot: root, project: t.ProjectName}
 	}
-	owned, ok := ownedByShard(items, s, vitestVersion)
+	owned, ok := ownedByShard(items, req.Parsed.Shard, req.Env.proj.VitestVersion)
 	if !ok {
 		disc.Cacheable, disc.ExcludedByTC = nil, nil
 		return disc
@@ -118,11 +131,11 @@ func applyShard(disc DiscoveryResult, projRoot string, s shardSpec, vitestVersio
 	return disc
 }
 
-func shardRoot(projRoot, projectName string, scope projectScope) string {
-	if id, ok := scope.lookup(projectName); ok && id.root != "" {
-		return id.root
-	}
-	return projRoot
+// shardPath is what Vitest hashes: the absolute path without as many characters as the root
+// has, which for a file inside the root is its path from there with a leading slash.
+func shardPath(root, file string) string {
+	path, skip := utf16.Encode([]rune(filepath.ToSlash(file))), len(utf16.Encode([]rune(filepath.ToSlash(root))))
+	return string(utf16.Decode(path[min(skip, len(path)):]))
 }
 
 func keepOwned(targets []discoveredTarget, mine map[string]struct{}) []discoveredTarget {

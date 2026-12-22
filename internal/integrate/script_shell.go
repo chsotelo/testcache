@@ -24,6 +24,14 @@ type ScriptShellPlan struct {
 	Env []string
 	// VitestArgs are the arguments for `tc vitest`.
 	VitestArgs []string
+	// scriptFirst marks a launcher that would prefer a package script over the binary.
+	scriptFirst bool
+}
+
+// RunsPackageScript reports whether the planned command, run from workDir, is not Vitest at
+// all but the package's own script named "vitest".
+func (p ScriptShellPlan) RunsPackageScript(workDir string) bool {
+	return p.scriptFirst && runsPackageScript(workDir)
 }
 
 // PlanScriptShell decides whether the arguments npm or pnpm gave to the script shell are a
@@ -55,7 +63,7 @@ func PlanScriptShell(shellArgs []string) ScriptShellPlan {
 	for _, a := range call.args {
 		args = append(args, a.text)
 	}
-	return ScriptShellPlan{Rewrite: true, Env: call.assignments, VitestArgs: args}
+	return ScriptShellPlan{Rewrite: true, Env: call.assignments, VitestArgs: args, scriptFirst: call.scriptFirst}
 }
 
 // ResolvesProjectVitest reports whether tc would run the very Vitest that the shell finds on

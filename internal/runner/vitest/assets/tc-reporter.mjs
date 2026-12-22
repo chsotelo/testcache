@@ -131,9 +131,86 @@ function toList(value) {
   return value ? [value] : [];
 }
 
+const SOURCE_EXTS = ['', '.ts', '.tsx', '.js', '.jsx', '.mts', '.mjs', '.cts', '.cjs', '.json'];
+const RELATIVE_IMPORT = /(?:\bfrom\s*|\bimport\s*\(?\s*|\brequire\s*\(\s*)['"](\.{1,2}\/[^'"]*)['"]/g;
+
+function isFile(p) {
+  try {
+    return fs.statSync(p).isFile();
+  } catch {
+    return false;
+  }
+}
+
+// relativeImports reads the files a module imports by relative path. Vitest loads some config
+// files through Node itself, where no module graph records what they import.
+function relativeImports(file) {
+  let source;
+  try {
+    source = fs.readFileSync(file, 'utf8');
+  } catch {
+    return [];
+  }
+  const out = [];
+  for (const [, spec] of source.matchAll(RELATIVE_IMPORT)) {
+    const base = path.resolve(path.dirname(file), spec);
+    const found = [...SOURCE_EXTS.map((ext) => base + ext), ...SOURCE_EXTS.slice(1).map((ext) => path.join(base, `index${ext}`))]
+      .find(isFile);
+    if (found) out.push(found);
+  }
+  return out;
+}
+
+// graphImports follows what Vite resolved for a module, aliases included.
+function graphImports(vitest, file) {
+  const out = [];
+  const servers = [vitest.vite, ...toList(vitest.projects).map((project) => project?.vite)];
+  for (const server of servers) {
+    for (const environment of Object.values(server?.environments || {})) {
+      for (const mod of environment?.moduleGraph?.getModulesByFile?.(file) || []) {
+        for (const imported of mod.importedModules || []) {
+          if (imported.file) out.push(imported.file);
+        }
+      }
+    }
+  }
+  return out;
+}
+
+// configFiles lists the project files a config names for Vitest to load in the workers
+// (runner, environment, serializers...), with everything they import.
+function configFiles(vitest) {
+  const queue = [];
+  for (const config of [vitest.config, ...toList(vitest.projects).map((project) => project?.config)]) {
+    if (!config) continue;
+    const named = [
+      config.runner,
+      config.environment,
+      config.diff,
+      config.snapshotEnvironment,
+      config.snapshotOptions?.snapshotEnvironment,
+      ...toList(config.snapshotSerializers),
+    ];
+    for (const value of named) {
+      if (typeof value !== 'string' || !/[\\/]/.test(value)) continue;
+      const file = path.resolve(config.root || process.cwd(), value);
+      const found = SOURCE_EXTS.map((ext) => file + ext).find(isFile);
+      if (found) queue.push(found);
+    }
+  }
+  const seen = new Set();
+  for (let next = 0; next < queue.length; next++) {
+    const file = queue[next];
+    if (seen.has(file) || file.includes(NODE_MODULES_SEGMENT)) continue;
+    seen.add(file);
+    queue.push(...relativeImports(file), ...graphImports(vitest, file));
+  }
+  return [...seen];
+}
+
 // Files and env vars read by the Vite main process, where the worker hooks cannot see them:
 // the config's own imports, globalSetup files and what they import, and configured setupFiles.
-function collectMainInputs(vitest, runtimeDir) {
+function collectMainInputs(vitest, runtimeDir, seen) {
   if (!vitest) return undefined;
   const configLoad = globalThis[Symbol.for('testcache.configLoad')];
   if (!configLoad) return undefined;
@@ -156,7 +233,7 @@ function collectMainInputs(vitest, runtimeDir) {
   // their files out of the shared set keeps the shared set the same for every filter.
   // Everything else, including the single unnamed project of a suite without projects, is
   // shared by the whole run, as before projects were cached.
-  const raw = [...configLoad.dependencies];
+  const raw = [...configLoad.dependencies, ...(seen?.files || []), ...configFiles(vitest)];
   raw.push(...toList(vitest.config?.globalSetup), ...toList(vitest.config?.setupFiles));
   const mainGraph = vitest.vite?.environments?.__vitest__?.moduleGraph;
   for (const mod of mainGraph?.idToModuleMap?.values() || []) {
@@ -392,6 +469,35 @@ function collectProjectReports(vitest) {
   });
 }
 
+// Reporters that only print. Any other one may write a report that a replayed file would be
+// missing from.
+const CONSOLE_REPORTERS = new Set(['default', 'basic', 'verbose', 'dot', 'tree', 'minimal', 'agent', 'hanging-process', 'github-actions']);
+
+function reportWritingReporter(vitest) {
+  if (process.env.TESTCACHE_PARTIAL_REPORTS === '1') return '';
+  const own = process.env.TESTCACHE_REPORTER_FILE ? realpathSafe(process.env.TESTCACHE_REPORTER_FILE) : '';
+  for (const entry of toList(vitest?.config?.reporters)) {
+    const name = Array.isArray(entry) ? entry[0] : entry;
+    if (typeof name !== 'string') return 'a custom reporter object';
+    if (CONSOLE_REPORTERS.has(name) || realpathSafe(name) === own) continue;
+    return `the ${name} reporter`;
+  }
+  return '';
+}
+
+// runRefusal is what keeps every result of a run out of the cache, whatever the projects.
+function runRefusal(vitest, seen) {
+  if (seen?.refusals.length > 0) return seen.refusals.join('; ');
+  if (vitest?.config?.coverage?.enabled) {
+    return 'coverage is enabled: a replayed file would be missing from the coverage report and its thresholds (run with --coverage=false to cache)';
+  }
+  const reporter = reportWritingReporter(vitest);
+  if (reporter) {
+    return `${reporter} is configured, and a replayed file would be missing from its report (set "partialReports" in testcache.json to accept that)`;
+  }
+  return '';
+}
+
 // findUncacheableConfig refuses the whole run only when no project can be told apart from
 // another. One uncacheable project is reported on its own entry and the rest stay cached.
 function findUncacheableConfig(vitest) {
@@ -428,6 +534,29 @@ function readGlobalMap(name) {
   return map instanceof Map ? Object.fromEntries(map.entries()) : undefined;
 }
 
+// moduleFacts joins what the source of each module implies with what the main process read
+// while loading and transforming it.
+function moduleFacts(seen) {
+  const facts = readGlobalMap('testcache.moduleFacts') || {};
+  for (const [file, record] of seen?.modules || []) {
+    facts[file] = { ...facts[file], reads: [...record.reads], lists: [...record.lists] };
+  }
+  return Object.keys(facts).length > 0 ? facts : undefined;
+}
+
+// unrunTests reports tests of a file that neither passed, failed nor were skipped on purpose:
+// the file's pass would stand for them.
+function unrunTests(testModule) {
+  for (const test of testModule.children?.allTests?.() || []) {
+    const result = test.result?.();
+    if (!result || result.state === 'pending') return true;
+    if (result.state === 'skipped' && /test run was aborted/i.test(result.note || '')) return true;
+  }
+  return false;
+}
+
+const INCOMPLETE_REASON = 'the run was cut short (bail or cancel) before every test of the file had run';
+
 const MAX_ERROR_TEXT = 200;
 
 // describeUnhandledError is the first line of an error Vitest reported outside any test.
@@ -453,8 +582,18 @@ export default class TestCacheReporter {
     this.typecheck = new Map();
   }
 
+  // With bail configured and reached, a file with skipped tests may be one the bail cut short.
+  markBailed() {
+    const bail = this.vitest?.config?.bail || 0;
+    if (bail <= 0 || this.modules.reduce((sum, mod) => sum + mod.testsFailed, 0) < bail) return;
+    for (const mod of this.modules) {
+      if (mod.testsSkipped > 0) mod.uncacheableReason = INCOMPLETE_REASON;
+    }
+  }
+
   onInit(vitest) {
     this.vitest = vitest;
+    globalThis[Symbol.for('testcache.configureProjects')]?.(vitest);
   }
 
   onUserConsoleLog(log) {
@@ -501,6 +640,7 @@ export default class TestCacheReporter {
       failedTests: counts.failedTests,
       logs,
       staticImports,
+      ...(unrunTests(testModule) ? { uncacheableReason: INCOMPLETE_REASON } : {}),
       // A *.test-d.ts file is never executed: tsc checks it, and tc keys it on tsc's build info.
       ...(typecheckOnly(testModule) ? { typecheck: true } : {}),
     });
@@ -530,7 +670,10 @@ export default class TestCacheReporter {
 
   onTestRunEnd(testModules, unhandledErrors) {
     if (!this.reportFile) return;
-    const errors = Array.isArray(unhandledErrors) ? unhandledErrors : [];
+    const ignored = this.vitest?.config?.dangerouslyIgnoreUnhandledErrors;
+    const errors = Array.isArray(unhandledErrors) && !ignored ? unhandledErrors : [];
+    const seen = globalThis[Symbol.for('testcache.mainCollect')]?.(this.vitest);
+    this.markBailed();
     fs.mkdirSync(path.dirname(this.reportFile), { recursive: true });
     const tmp = `${this.reportFile}.${process.pid}.tmp`;
     fs.writeFileSync(
@@ -539,10 +682,11 @@ export default class TestCacheReporter {
         modules: this.modules,
         projects: collectProjectReports(this.vitest),
         importGlobs: readGlobalMap('testcache.importGlobs'),
-        moduleFacts: readGlobalMap('testcache.moduleFacts'),
-        mainInputs: collectMainInputs(this.vitest, this.runtimeDir),
-        uncacheableReason: findUncacheableConfig(this.vitest),
+        moduleFacts: moduleFacts(seen),
+        mainInputs: collectMainInputs(this.vitest, this.runtimeDir, seen),
+        uncacheableReason: runRefusal(this.vitest, seen) || findUncacheableConfig(this.vitest),
         nodeVersion: process.version,
+        present: seen?.present || [],
         ...(this.typecheck.size > 0 ? { typecheck: [...this.typecheck.values()] } : {}),
         ...(errors.length > 0
           ? { unhandledErrors: errors.length, firstUnhandledError: describeUnhandledError(errors[0]) }

@@ -6,8 +6,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"path/filepath"
-	"sort"
 	"time"
 
 	"github.com/chsotelo/testcache/internal/cache"
@@ -55,13 +53,21 @@ func (r *Runner) RunTests(ctx context.Context, opts runner.RunOptions) (int, err
 	workDir := resolveRealPath(opts.WorkDir)
 	log := runLogger(opts)
 	opts.Log = log
+	if _, foreign := requestedVitest(workDir, parsed.RootDir); foreign {
+		return r.handToVitest(ctx, workDir, opts, "the vitest to run is not the project's own")
+	}
 	if parsed.BypassCache {
-		log.Info(runlog.EventPassthrough, "a vitest mode tc does not cache; running plain vitest")
-		return r.runPassthrough(ctx, workDir, opts)
+		return r.handToVitest(ctx, workDir, opts, parsed.BypassReason)
+	}
+	if vitestWouldWatch(parsed, workDir) {
+		return r.handToVitest(ctx, workDir, opts, "vitest would watch")
 	}
 	env, err := r.prepareEnv(workDir, parsed, true, log)
 	if err != nil {
-		return 1, err
+		return r.afterFailure(ctx, workDir, opts, err)
+	}
+	if reason := uncachedReason(env, parsed); reason != "" {
+		return r.handToVitest(ctx, workDir, opts, reason)
 	}
 	if parsed.Changed {
 		sources, err := changedFiles(ctx, env.proj.ProjectRoot, parsed.ChangedSince)
@@ -73,6 +79,8 @@ func (r *Runner) RunTests(ctx context.Context, opts runner.RunOptions) (int, err
 		}
 		parsed.RelatedSources = sources
 	}
+	// Deferred before saveFileHashes, so the cache stays marked as in use until that is done.
+	defer env.releaseGuard(env.openCache())
 	defer env.saveFileHashes()
 	env.attachTrace(opts.Trace)
 
@@ -86,7 +94,7 @@ func (r *Runner) RunTests(ctx context.Context, opts runner.RunOptions) (int, err
 		return r.runPassthrough(ctx, workDir, opts)
 	}
 	if err != nil {
-		return 1, err
+		return r.afterFailure(ctx, workDir, opts, err)
 	}
 	env.trace.AddPhase(runlog.PhaseDiscover, time.Since(discStart))
 	env.logPhase(runlog.PhaseDiscover, time.Since(discStart),
@@ -98,9 +106,13 @@ func (r *Runner) RunTests(ctx context.Context, opts runner.RunOptions) (int, err
 
 	plan, err := r.buildExecutionPlan(env, parsed, opts, disc)
 	if err != nil {
-		return 1, err
+		return r.afterFailure(ctx, workDir, opts, err)
 	}
-	return r.executeAndReport(ctx, plan)
+	code, err := r.executeAndReport(ctx, plan)
+	if isNotStarted(err) {
+		return r.afterFailure(ctx, workDir, opts, err)
+	}
+	return code, err
 }
 
 func (r *Runner) buildExecutionPlan(env *runEnv, parsed ParsedArgs, opts runner.RunOptions, disc DiscoveryResult) (executionPlan, error) {
@@ -159,11 +171,7 @@ func (r *Runner) executeAndReport(ctx context.Context, plan executionPlan) (int,
 	// A closure: the guards are taken below, after this defer is set.
 	defer func() { releaseAll(guards) }()
 	if !plan.noCache && len(misses) > 0 {
-		var err error
-		guards, misses, hits, err = r.lockAndRecheck(plan)
-		if err != nil {
-			return 1, err
-		}
+		guards, misses, hits = r.lockAndRecheck(plan)
 	}
 
 	if plan.related != nil {
@@ -173,15 +181,24 @@ func (r *Runner) executeAndReport(ctx context.Context, plan executionPlan) (int,
 	// Counts are per (project, file). A path handed to Vitest runs in every selected project,
 	// so the number of pairs that missed is the number Vitest runs, not the number of paths.
 	runPairs := len(misses) + len(plan.excluded)
-	counts := traceCounts{discovered: plan.totalFiles, cached: len(hits), run: runPairs, misses: misses}
+	// A path Vitest is about to run executes in every selected project. Replaying a hit of
+	// that path would print the same (project, file) twice when another project missed: such
+	// a hit is held back, counts as run, and its result is checked like any other.
+	replay, held := splitReplay(hits, misses)
+	counts := traceCounts{discovered: plan.totalFiles, cached: len(replay), run: runPairs + len(held), misses: misses}
 	if plan.related == nil {
 		plan.env.traceFileCounts(counts)
 	}
 	exitCode, ran := 0, resultTally{known: true}
 	var missing []string
 	if len(toRun) > 0 {
+		if err := plan.env.store.CheckWritable(); err != nil {
+			plan.env.log.With(runlog.ComponentCache).Warn(runlog.EventCacheWriteFailed,
+				"the cache directory cannot be written; running plain vitest", runlog.AttrError, err)
+			return r.runPassthrough(ctx, resolveRealPath(plan.opts.WorkDir), plan.opts)
+		}
 		res, err := r.executeMissed(ctx, missedRunRequest{
-			env: plan.env, parsed: plan.parsed, toRun: toRun, misses: misses, opts: plan.opts,
+			env: plan.env, parsed: plan.parsed, toRun: toRun, misses: misses, held: held, opts: plan.opts,
 			related: plan.related,
 		})
 		if err != nil {
@@ -204,12 +221,12 @@ func (r *Runner) executeAndReport(ctx context.Context, plan executionPlan) (int,
 		counts.discovered, counts.run = totalFiles, runFiles
 		plan.env.traceFileCounts(counts)
 	}
-	// A path Vitest is about to run executes in every selected project. Replaying a hit of
-	// that path would print the same (project, file) twice when another project missed.
-	replay, _ := splitReplay(hits, misses)
 	if plan.related == nil {
-		// Such a hit was run again by Vitest: it counts as run, not as cached.
-		runFiles += len(hits) - len(replay)
+		runFiles += len(held)
+	}
+	if plan.parsed.FullReport {
+		// A machine reads stdout: tc's own lines go to stderr.
+		plan.opts.Stdout = plan.opts.Stderr
 	}
 	savedMs, cached := replayCachedHits(plan.opts.Stdout, replay)
 	printCombinedTotals(plan.opts.Stdout, cached, ran)
@@ -396,7 +413,7 @@ func (e *runEnv) lookupCachedEntry(st *targetState) bool {
 }
 
 func (e *runEnv) computeVariantKey(baseKey string, variant cache.DepVariant) (string, bool) {
-	depHashes, ok := e.hashDepPaths(variant.Deps)
+	depHashes, ok := e.hashTestDeps(variant.Deps)
 	if !ok {
 		return "", false
 	}
@@ -424,68 +441,19 @@ func (e *runEnv) hashDepPaths(relPaths []string) ([]cache.DepHash, bool) {
 	return hashes, true
 }
 
-// hashDep hashes one recorded dependency: a whole file, or the keys a test read of a JSON file.
-func (e *runEnv) hashDep(dep string) (string, error) {
-	if rel, raw := fingerprint.SplitRawDep(dep); raw {
-		return e.hasher.HashFile(filepath.Join(e.proj.RepoRoot, filepath.FromSlash(rel)))
-	}
-	rel, reads, partial := fingerprint.SplitJSONReads(dep)
-	abs := filepath.Join(e.proj.RepoRoot, filepath.FromSlash(rel))
-	if partial {
-		return e.hasher.HashJSONReads(abs, reads)
-	}
-	return e.hasher.HashDependency(abs)
-}
-
 // depFile is the file behind a recorded dependency, relative to the repository root.
 func depFile(dep string) string {
-	if rel, raw := fingerprint.SplitRawDep(dep); raw {
+	if rel, kind := fingerprint.SplitDep(dep); kind != fingerprint.DepPlain {
 		return rel
 	}
 	rel, _, _ := fingerprint.SplitJSONReads(dep)
 	return rel
 }
 
-func (r *Runner) lockAndRecheck(plan executionPlan) ([]*lock.Guard, []*targetState, []*targetState, error) {
-	env, hits := plan.env, plan.hits
-	sorted := append([]*targetState(nil), plan.misses...)
-	sort.Slice(sorted, func(i, j int) bool { return sorted[i].baseKey < sorted[j].baseKey })
-
-	var guards []*lock.Guard
-	var stillMissed []*targetState
-	for _, st := range sorted {
-		lockPath := filepath.Join(env.store.LocksDir(), "key-"+st.baseKey+".lock")
-		waited := false
-		lockStart := time.Now()
-		g, err := lock.Acquire(lockPath, func() {
-			waited = true
-			env.log.With(runlog.ComponentLock).Notice(runlog.EventQueued,
-				"queued waiting for in-progress run of "+st.relPath, "file", st.relPath)
-		})
-		env.trace.AddPhase(runlog.PhaseLockWait, time.Since(lockStart))
-		if err != nil {
-			releaseAll(guards)
-			return nil, nil, nil, fmt.Errorf("acquire key lock for %s: %w", st.relPath, err)
-		}
-		if waited {
-			// The run we waited for may have recorded new main-process inputs: key like it did.
-			env.reloadConfigInputs(plan.parsed, sorted)
-		}
-		if !st.revalidating && !st.quarantined && env.lookupCachedEntry(st) {
-			env.releaseGuard(g)
-			hits = append(hits, st)
-			continue
-		}
-		guards = append(guards, g)
-		stillMissed = append(stillMissed, st)
-	}
-	return guards, stillMissed, hits, nil
-}
-
 // splitReplay keeps the hits whose file Vitest will not re-execute. Passing a path as a
 // positional runs it in every selected project, so a hit of a path that is also a miss is
 // printed by Vitest and must not be printed again from the cache. The held-back hit is not
-// a miss: its stored result stays, and the run does not overwrite it.
+// a miss: its stored result stays and is not overwritten, unless the file fails.
 func splitReplay(hits, misses []*targetState) (replay, held []*targetState) {
 	running := make(map[string]struct{}, len(misses))
 	for _, st := range misses {
@@ -527,6 +495,17 @@ func releaseAll(guards []*lock.Guard) {
 			_ = g.Release()
 		}
 	}
+}
+
+// openCache marks the repository's cache as in use, so tc clean does not delete it under
+// the run, and drops what earlier cache formats left behind. The guard may be nil.
+func (e *runEnv) openCache() *lock.Guard {
+	guard, err := e.store.HoldForRun()
+	if err != nil {
+		e.log.With(runlog.ComponentLock).Debug(runlog.EventCacheWriteFailed, "could not mark the cache as in use", runlog.AttrError, err)
+	}
+	e.store.SweepOldFormats()
+	return guard
 }
 
 // releaseGuard frees one lock, reporting a failure with TC_VERBOSE.

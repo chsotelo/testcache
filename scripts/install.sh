@@ -23,8 +23,8 @@ PRELOAD_DIR="${PREFIX:-$HOME/.local}/lib/testcache"
 PRELOAD="$PRELOAD_DIR/node-preload.cjs"
 ZSHENV="${ZDOTDIR:-$HOME}/.zshenv"
 BASHRC="$HOME/.bashrc"
-BLOCK_BEGIN="# >>> testcache (tc) >>>"
-BLOCK_END="# <<< testcache (tc) <<<"
+# shellcheck source=scripts/rcblock.sh
+. "$SCRIPT_DIR/rcblock.sh"
 
 usage() { echo "usage: $0 [--no-integrations | --no-node-preload]" >&2; exit 2; }
 
@@ -37,6 +37,15 @@ case "${1:-}" in
   *) usage ;;
 esac
 [ "$#" -le 1 ] || usage
+
+rc_files=("$ZSHENV")
+if [ "$(basename "${SHELL:-}")" = "bash" ]; then rc_files+=("$BASHRC"); fi
+# Checked before anything is installed, so a damaged rc file leaves the machine as it was.
+if [ "$activate" -eq 1 ]; then
+  for rc in "${rc_files[@]}"; do
+    check_rc "$rc" || exit 1
+  done
+fi
 
 # A release archive ships the binary in bin/tc; a source checkout builds it.
 PREBUILT="$REPO_ROOT/bin/tc"
@@ -64,7 +73,7 @@ VERSION="${VERSION#tc }"
 [ "$(TC_DISABLE=1 "$tmp_bin" script-shell -c 'printf ok')" = "ok" ] || { echo "tc script shell self-check failed; nothing installed" >&2; exit 1; }
 mv -f "$tmp_bin" "$TC_BIN"
 trap - EXIT
-ln -sf tc "$TC_SHELL"
+ln -sfn tc "$TC_SHELL"
 echo "Installed tc ${VERSION} to $TC_BIN"
 
 # The Node preload is always written next to the binary, activated or not: a shell opened
@@ -74,6 +83,7 @@ echo "Installed tc ${VERSION} to $TC_BIN"
 mkdir -p "$PRELOAD_DIR"
 # Kept next to the preload: an install from a downloaded archive has no checkout to run it from.
 UNINSTALLER="$PRELOAD_DIR/uninstall.sh"
+cp "$SCRIPT_DIR/rcblock.sh" "$PRELOAD_DIR/rcblock.sh.tmp" && chmod 644 "$PRELOAD_DIR/rcblock.sh.tmp" && mv -f "$PRELOAD_DIR/rcblock.sh.tmp" "$PRELOAD_DIR/rcblock.sh"
 cp "$SCRIPT_DIR/uninstall.sh" "$UNINSTALLER.tmp" && chmod 755 "$UNINSTALLER.tmp" && mv -f "$UNINSTALLER.tmp" "$UNINSTALLER"
 tmp_preload="$(mktemp "$PRELOAD_DIR/.node-preload.XXXXXX")"
 trap 'rm -f "$tmp_preload"' EXIT
@@ -118,11 +128,8 @@ fi
 # which every zsh (interactive, scripts, editors' terminals) loads. When the login shell is
 # bash, the same POSIX block also goes to ~/.bashrc, which interactive bash shells load.
 write_env_block() {
-  local rc="$1" tmp
-  tmp="$(mktemp)"
-  if [ -f "$rc" ]; then
-    awk -v b="$BLOCK_BEGIN" -v e="$BLOCK_END" '$0==b{skip=1} !skip{print} $0==e{skip=0}' "$rc" > "$tmp"
-  fi
+  local rc="$1" block
+  block="$(mktemp)"
   {
     printf '%s\n' "$BLOCK_BEGIN"
     printf '%s\n' "# Serves Vitest runs through tc. Off: TC_DISABLE=1. Check: tc doctor. Remove: $UNINSTALLER"
@@ -143,12 +150,10 @@ write_env_block() {
       printf '%s\n' 'fi'
     fi
     printf '%s\n' "$BLOCK_END"
-  } >> "$tmp"
-  [ -f "$rc" ] && cp -p "$rc" "$rc.tc-backup"
-  mv -f "$tmp" "$rc"
+  } > "$block"
+  put_block "$rc" "$block"
+  rm -f "$block"
 }
-rc_files=("$ZSHENV")
-if [ "$(basename "${SHELL:-}")" = "bash" ]; then rc_files+=("$BASHRC"); fi
 for rc in "${rc_files[@]}"; do
   write_env_block "$rc"
 done

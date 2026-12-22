@@ -38,6 +38,8 @@ type runEnv struct {
 	trace *runlog.Trace
 	// paths is created by realPaths when the first result of a run is stored.
 	paths *realPaths
+	// runMemo is created by memo on the first dependency hashed.
+	runMemo *runMemo
 }
 
 func (e *runEnv) realPaths() *realPaths {
@@ -49,8 +51,11 @@ func (e *runEnv) realPaths() *realPaths {
 
 // discoveryMemo remembers which discovery record this process used.
 type discoveryMemo struct {
-	key        string
-	candidates []string
+	key    string
+	walked walkResult
+	scope  *discoveryScope
+	// filtered is the key of the list made with filters, when one was needed.
+	filtered string
 }
 
 func (r *Runner) prepareEnv(workDir string, parsed ParsedArgs, allowNode bool, log *runlog.Logger) (*runEnv, error) {
@@ -77,6 +82,9 @@ func (r *Runner) prepareEnv(workDir string, parsed ParsedArgs, allowNode bool, l
 	cfg, cfgHash, err := config.Load(proj.RepoRoot, proj.ProjectRoot)
 	if err != nil {
 		return nil, err
+	}
+	for _, warning := range cfg.Warnings {
+		log.With(runlog.ComponentSetup).Warn(runlog.EventConfigWarning, warning)
 	}
 	configureHasher(hasher, cfg.NormalizeHash, log)
 	node, err := resolveNodeVersion(nodeVersionRequest{baseCacheDir: baseCacheDir, projectRoot: proj.ProjectRoot, allowNode: allowNode})

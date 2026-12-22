@@ -16,11 +16,18 @@ import (
 )
 
 type coverageFile struct {
-	TestPath          string   `json:"testPath"`
-	HasCoverage       *bool    `json:"hasCoverage,omitempty"`
-	ExecutedFiles     []string `json:"executedFiles"`
-	LoadedFiles       []string `json:"loadedFiles,omitempty"`
-	FsReads           []string `json:"fsReads,omitempty"`
+	TestPath      string   `json:"testPath"`
+	HasCoverage   *bool    `json:"hasCoverage,omitempty"`
+	ExecutedFiles []string `json:"executedFiles"`
+	LoadedFiles   []string `json:"loadedFiles,omitempty"`
+	FsReads       []string `json:"fsReads,omitempty"`
+	FsExists      []string `json:"fsExists,omitempty"`
+	FsModes       []string `json:"fsModes,omitempty"`
+	FsLists       []string `json:"fsLists,omitempty"`
+	FsTrees       []string `json:"fsTrees,omitempty"`
+	FsLinks       []string `json:"fsLinks,omitempty"`
+	// FsPresent are the paths among the ones above that were there before the run.
+	FsPresent         []string `json:"fsPresent,omitempty"`
 	EnvReads          []string `json:"envReads,omitempty"`
 	UncacheableReason string   `json:"uncacheableReason,omitempty"`
 	// JSONReads maps a tracked JSON file to the reads made of it (see fingerprint.JoinJSONReads),
@@ -37,6 +44,8 @@ type reportPayload struct {
 	ModuleFacts       json.RawMessage `json:"moduleFacts,omitempty"`
 	UncacheableReason string          `json:"uncacheableReason,omitempty"`
 	NodeVersion       string          `json:"nodeVersion,omitempty"`
+	// Present are the paths the main process read that were there before the run.
+	Present []string `json:"present,omitempty"`
 	// Typecheck is how Vitest ran tsc, for each project whose type tests ran.
 	Typecheck []reportTypecheck `json:"typecheck,omitempty"`
 	// UnhandledErrors counts the errors Vitest reported outside any test, which fail the run
@@ -77,13 +86,18 @@ type persistResultsRequest struct {
 	env        *runEnv
 	parsed     ParsedArgs
 	misses     []*targetState
+	held       []*targetState
 	covDir     string
 	reportPath string
 	wallMs     int64
 	runCount   int
-	window     *runWindow
-	stdout     io.Writer
-	stderr     io.Writer
+	// exitCode is Vitest's, and missing the number of files it was given and said nothing
+	// about.
+	exitCode int
+	missing  int
+	window   *runWindow
+	stdout   io.Writer
+	stderr   io.Writer
 }
 
 type saveModuleRequest struct {
@@ -107,6 +121,10 @@ type moduleDepsResult struct {
 	envVars           []string
 	uncacheableReason string
 	fallback          bool
+	// modules names the entries of deps that the test loaded as code.
+	modules map[string]struct{}
+	// present are the paths the test found on disk that were there before the run (absolute).
+	present []string
 }
 
 func persistRunResults(req persistResultsRequest) (int, error) {
@@ -126,6 +144,7 @@ func persistRunResults(req persistResultsRequest) (int, error) {
 		globIndex: indexImportGlobs(report.ImportGlobs),
 		facts:     indexModuleFacts(report.ModuleFacts),
 	}
+	req.window.notePresent(report.Present)
 	batch.runReason = refreshInputsAfterRun(req, report)
 	// refreshInputsAfterRun re-keys each pair with its resolved project, so the match below
 	// sees the project name the reporter used.
@@ -139,16 +158,30 @@ func persistRunResults(req persistResultsRequest) (int, error) {
 	if batch.runReason == "" && report.UnhandledErrors > 0 {
 		batch.runReason = unhandledErrorsReason(report.UnhandledErrors, report.FirstUnhandledError)
 	}
+	if batch.runReason == "" {
+		batch.runReason = unexplainedExitReason(req, report.Modules)
+	}
 	if batch.runReason == "" && hasTypecheckPass(report.Modules) {
 		batch.typecheck = prepareTypecheck(req.env, report.Typecheck)
 	}
 	saved := 0
+	heldByPair := make(map[string]*targetState, len(req.held))
+	for _, st := range req.held {
+		heldByPair[st.project.name+"\x00"+st.absPath] = st
+	}
 
 	for _, mod := range report.Modules {
 		abs := resolveRealPath(mod.TestPath)
 		st, ok := byPair[mod.ProjectName+"\x00"+abs]
 		if !ok {
 			st, ok = byPair["\x00"+abs]
+		}
+		if held, isHeld := heldByPair[mod.ProjectName+"\x00"+abs]; isHeld {
+			// A cached pair Vitest ran again: its stored pass stays, unless it now fails.
+			if !mod.Passed {
+				handleFailedModule(req, held, mod)
+			}
+			continue
 		}
 		if !ok {
 			// A file excluded by testcache.json: it ran, and its pass is never stored.
@@ -257,14 +290,11 @@ func firstReason(reasons ...string) string {
 }
 
 func handleFailedModule(req persistResultsRequest, st *targetState, mod reportModule) {
-	if st.revalidating && st.hit != nil && st.hit.Passed {
-		if err := quarantineStaleTest(quarantineRequest{
-			env:         req.env,
-			st:          st,
-			failedTests: mod.FailedTests,
-		}); err != nil {
-			req.env.logQuarantineFailure(st, err)
-		}
+	// A missed pair has a cached pass only when it is being revalidated or was held back.
+	if st.hit != nil && st.hit.Passed {
+		recordStaleFailure(staleFailure{
+			env: req.env, parsed: req.parsed, window: req.window, st: st, failedTests: mod.FailedTests,
+		})
 	}
 	if err := saveFailedModuleMeta(req.env, req.parsed, st, readUncacheableReason(req.covDir, st.project.name, st.absPath)); err != nil {
 		req.env.logMetaFailure(st, err)
@@ -289,12 +319,13 @@ func savePassedModule(req saveModuleRequest) (bool, error) {
 		req.env.log.With(runlog.ComponentPersist).Silent().Warn(runlog.EventStaticGraphFallback,
 			"coverage data missing; keyed on the static import graph", "file", req.st.relPath)
 	}
-	depHashes, hashOK := req.env.hashDepPaths(depRes.deps)
+	depHashes, hashOK := req.env.hashTestDeps(depRes.deps)
 	globHashes, globOK := req.env.hashGlobDeps(depRes.globs)
 	if !hashOK || !globOK {
 		return false, saveUncacheablePassedMeta(req.env, req.parsed, req.st, req.env.unreadableInputReason(depRes))
 	}
-	if reason := req.window.rejectModule(req.env, moduleInputs{st: req.st, deps: depHashes, globs: globHashes}); reason != "" {
+	req.window.notePresent(depRes.present)
+	if reason := req.window.rejectModule(req.env, moduleInputs{st: req.st, deps: depHashes, globs: globHashes, modules: depRes.modules}); reason != "" {
 		return false, saveUncacheablePassedMeta(req.env, req.parsed, req.st, reason)
 	}
 	envPairs := fingerprint.LookupEnvPairs(depRes.envVars)
@@ -340,6 +371,20 @@ func unhandledErrorsReason(n int, first string) string {
 		return "the run reported " + noun + " outside any test"
 	}
 	return fmt.Sprintf("the run reported %s outside any test (%s)", noun, first)
+}
+
+// unexplainedExitReason refuses a run that failed although nothing in its report did: plain
+// Vitest would fail again, and a replayed pass would not.
+func unexplainedExitReason(req persistResultsRequest, modules []reportModule) string {
+	if req.exitCode == 0 || req.missing > 0 {
+		return ""
+	}
+	for _, mod := range modules {
+		if !mod.Passed {
+			return ""
+		}
+	}
+	return fmt.Sprintf("Vitest exited with %d although every file passed", req.exitCode)
 }
 
 // unreadableInputReason names the input whose content could not be read. Without it the pass
@@ -415,7 +460,7 @@ func savePassedEntryAndMeta(in savePassedMetaRequest) error {
 	meta.LastPassFullKey = in.fullKey
 	meta.LastPassDeps = in.depHashes
 	meta.LastPassGlobs = in.globHashes
-	meta.LastPassDynamicEnv = toEnvSnapshots(in.envPairs)
+	meta.LastPassDynamicEnv = toEnvSnapshots(req.env.store, in.envPairs)
 	return req.env.store.SaveTestMeta(meta)
 }
 
@@ -460,21 +505,10 @@ func buildTestMeta(env *runEnv, parsed ParsedArgs, st *targetState, passed bool)
 		NodeVersion:   env.nodeVer,
 		ConfigHash:    env.cfgHash,
 		ProjectFiles:  env.proj.ProjectFiles,
-		Args:          append([]string(nil), parsed.CacheableFlags...),
+		Args:          env.keyArgs(parsed),
 		TestFileHash:  st.fileHash,
-		AllowEnv:      toEnvSnapshots(env.envPairs),
+		AllowEnv:      toEnvSnapshots(env.store, env.envPairs),
 	}
-}
-
-func toEnvSnapshots(pairs []fingerprint.EnvPair) []cache.EnvSnapshot {
-	if len(pairs) == 0 {
-		return nil
-	}
-	out := make([]cache.EnvSnapshot, len(pairs))
-	for i, p := range pairs {
-		out[i] = cache.EnvSnapshot{Key: p.Key, Value: p.Value, Set: p.Set}
-	}
-	return out
 }
 
 func formatCapturedLogs(logs []string) string {

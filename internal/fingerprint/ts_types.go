@@ -5,7 +5,8 @@ import "bytes"
 // A type-only statement leaves nothing in the code that runs, so a change inside one cannot
 // change a test result. stripTypeStatements removes the top-level ones: "import type",
 // "export type", type aliases and interfaces. Where the end of a statement is unclear it
-// removes less, never more: what stays is hashed like any other code.
+// removes less, never more: what stays is hashed like any other code. A removal that would
+// let the lines around it read as one leaves a ";" behind (see ts_keep.go).
 
 const (
 	kwImport    = "import"
@@ -36,25 +37,42 @@ func isTypeScriptExt(ext sourceExt) bool {
 // offsets in src of the words that open a top-level line.
 func stripTypeStatements(src []byte, starts []int) []byte {
 	var out []byte
-	pos := 0
+	var exported map[string]bool
+	pos, removed := 0, false
+	// Whether the file stays an ES module once its type-only statements are gone.
+	removedESM, keptESM := false, false
 	for _, s := range starts {
 		if s < pos {
 			continue
 		}
 		end := typeStatementEnd(src, s)
 		if end <= s {
+			keptESM = keptESM || isModuleStatement(src, s)
 			continue
 		}
-		out = append(out, src[pos:s]...)
-		pos = end
+		if exported == nil {
+			exported = exportedNames(src)
+		}
+		if mustKeepTypeStatement(src[s:end], exported) {
+			keptESM = keptESM || isModuleStatement(src, s)
+			continue
+		}
+		removedESM = removedESM || isModuleStatement(src, s)
+		out = appendKept(out, src[pos:s], removed)
+		pos, removed = end, true
 		if pos < len(src) && src[pos] == '\n' {
 			pos++
 		}
 	}
-	if pos == 0 {
+	if !removed {
 		return src
 	}
-	return bytes.TrimRight(append(out, src[pos:]...), "\n")
+	out = bytes.TrimRight(appendKept(out, src[pos:], true), "\n")
+	if removedESM && !keptESM {
+		// Compilers read a file without "import" or "export" as a script.
+		out = append(out, "\nexport{}"...)
+	}
+	return out
 }
 
 // typeStatementEnd returns where the type-only statement starting at s ends, or s when the
@@ -221,10 +239,19 @@ func (t *typeScan) endsAtNewline(i int) bool {
 	if t.iface {
 		return t.bodyClosed
 	}
-	if bytes.IndexByte([]byte("=|&,<:?"), t.prev) >= 0 || (t.prev == '>' && t.prev2 == '=') {
+	if bytes.IndexByte([]byte("=|&,<:?."), t.prev) >= 0 || (t.prev == '>' && t.prev2 == '=') {
 		return false
 	}
-	return i+1 >= len(t.src) || bytes.IndexByte([]byte("|&?:>"), t.src[i+1]) < 0
+	if isTypeOperatorWord(lastWord(t.src[:i])) {
+		return false
+	}
+	if i+1 >= len(t.src) {
+		return true
+	}
+	if next, _ := readWord(t.src, i+1); next == "extends" || next == "is" {
+		return false
+	}
+	return bytes.IndexByte([]byte("|&?:>."), t.src[i+1]) < 0
 }
 
 // afterInterfaceBrace decides, after a "}" that closes to the top level, whether it closed

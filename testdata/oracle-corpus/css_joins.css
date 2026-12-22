@@ -1,0 +1,9 @@
+div/*
+*/.foo {
+  color: red;
+}
+
+a/*
+*/:hover {
+  margin: 0;
+}

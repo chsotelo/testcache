@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -19,8 +20,6 @@ const (
 	// maxHookInputBytes bounds what the hook reads from stdin.
 	maxHookInputBytes = 4 << 20
 	changeDirCommand  = "cd"
-	// tcVitestCommand replaces the launcher and "vitest" of a rewritten command.
-	tcVitestCommand = "tc vitest"
 )
 
 // hookInput is the part of the PreToolUse payload the hook reads.
@@ -44,11 +43,19 @@ type hookSpecificOutput struct {
 type HookRewriter struct {
 	// HasVitest reports whether a project directory resolves a Vitest binary.
 	HasVitest func(dir string) bool
+	// TC is the shell word that starts tc in a rewritten command. Empty rewrites nothing.
+	TC string
 }
 
-// NewHookRewriter returns a rewriter that checks the file system for Vitest.
+// NewHookRewriter returns a rewriter that checks the file system for Vitest and calls this
+// very binary by its path: a bare "tc" may be missing from PATH, or be iproute2's on Linux.
 func NewHookRewriter() HookRewriter {
-	return HookRewriter{HasVitest: func(dir string) bool { return vitest.LocateBinary(dir) != "" }}
+	h := HookRewriter{HasVitest: func(dir string) bool { return vitest.LocateBinary(dir) != "" }}
+	if exe, err := os.Executable(); err == nil {
+		home, _ := os.UserHomeDir()
+		h.TC = quoteShellPath(exe, home)
+	}
+	return h
 }
 
 // RunClaudeHook reads a PreToolUse payload from stdin and, when the Bash command runs Vitest
@@ -114,11 +121,11 @@ type textEdit struct {
 }
 
 // RewriteCommand returns command with every direct Vitest single run replaced by
-// `TC_INVOKED_BY=claude-hook tc vitest ...`. Only the launcher is replaced; arguments, pipes,
+// `TC_INVOKED_BY=claude-hook <tc> vitest ...`. Only the launcher is replaced; arguments, pipes,
 // redirections and neighbouring commands stay byte for byte. It reports false when nothing
 // changes: no such call, a construct it does not model, or a directory without Vitest.
 func (h HookRewriter) RewriteCommand(command, cwd string) (string, bool) {
-	if cwd == "" || !strings.Contains(command, string(wordVitest)) {
+	if h.TC == "" || cwd == "" || !strings.Contains(command, string(wordVitest)) {
 		return command, false
 	}
 	scan, ok := splitShellCommand(command)
@@ -133,13 +140,13 @@ func (h HookRewriter) RewriteCommand(command, cwd string) (string, bool) {
 			continue
 		}
 		call, found := findVitestCall(seg.words)
-		if !found || !call.isSingleRun() || !dirKnown || !h.HasVitest(dir) {
+		if !found || !call.isSingleRun() || !dirKnown || !h.HasVitest(dir) || (call.scriptFirst && runsPackageScript(dir)) {
 			continue
 		}
 		prefix := runlog.EnvInvokedBy + "=" + string(runlog.InvokerClaudeHook) + " "
 		edits = append(edits,
 			textEdit{start: seg.words[0].start, end: seg.words[0].start, text: prefix},
-			textEdit{start: call.launcherStart, end: call.vitestEnd, text: tcVitestCommand})
+			textEdit{start: call.launcherStart, end: call.vitestEnd, text: h.TC + " " + string(wordVitest)})
 	}
 	if len(edits) == 0 {
 		return command, false

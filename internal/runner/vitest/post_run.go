@@ -6,7 +6,6 @@ import (
 
 	"github.com/chsotelo/testcache/internal/cache"
 	"github.com/chsotelo/testcache/internal/fingerprint"
-	"github.com/chsotelo/testcache/internal/runlog"
 )
 
 type baseKeyTarget struct {
@@ -28,7 +27,7 @@ func computeTargetBaseKey(env *runEnv, parsed ParsedArgs, target baseKeyTarget) 
 		NodeVersion:      env.nodeVer,
 		ConfigHash:       env.cfgHash,
 		ProjectFiles:     env.proj.ProjectFiles,
-		Args:             parsed.CacheableFlags,
+		Args:             env.keyArgs(parsed),
 		TestFile:         relSlashPath(env.proj.RepoRoot, target.absPath),
 		TestFileHash:     target.fileHash,
 		Env:              env.envPairs,
@@ -70,7 +69,7 @@ func refreshInputsAfterRun(req persistResultsRequest, report reportPayload) stri
 	// Re-key before the modules are matched, so a pair picks up its resolved project and a
 	// project that cannot be cached is stored with its own reason.
 	rekeyTargets(env, req.parsed, req.misses)
-	env.rekeyDiscovery(req.parsed)
+	env.confirmDiscovery(req.parsed)
 	return req.window.rejectProjectFiles(env)
 }
 
@@ -153,25 +152,6 @@ func (e *runEnv) reloadConfigInputs(parsed ParsedArgs, states []*targetState) {
 		return
 	}
 	rekeyTargets(e, parsed, states)
-}
-
-// rekeyDiscovery files the test list found before the run under the discovery key the next
-// run will compute, so learning new main-process inputs does not cost a second `vitest list`.
-func (e *runEnv) rekeyDiscovery(parsed ParsedArgs) {
-	if e.discovery == nil {
-		return
-	}
-	newKey := computeDiscoveryKey(e, parsed, e.discovery.candidates)
-	if newKey == e.discovery.key {
-		return
-	}
-	if rec := e.store.LoadDiscovery(e.discovery.key); rec != nil {
-		rec.Key = newKey
-		if err := e.store.SaveDiscovery(*rec); err != nil {
-			e.log.With(runlog.ComponentDiscover).Warn(runlog.EventCacheWriteFailed,
-				"could not save the test file list", runlog.AttrError, err)
-		}
-	}
 }
 
 func sameConfigInputs(a, b cache.ConfigInputs) bool {

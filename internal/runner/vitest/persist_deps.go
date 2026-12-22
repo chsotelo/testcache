@@ -62,27 +62,35 @@ func loadModuleDeps(req loadModuleDepsRequest) moduleDepsResult {
 	if !hasCov {
 		importers, loaded, executed = req.staticImports, req.staticImports, req.staticImports
 	}
-	facts := req.facts.collectDeps(append([]string{req.absTestPath}, loaded...))
-	uncacheable := cf.UncacheableReason
-	if outside := req.paths.outsideModules(append(append([]string(nil), executed...), facts...)); uncacheable == "" && len(outside) > 0 {
+	all := append([]string{req.absTestPath}, loaded...)
+	facts := req.facts.collect(all)
+	importers = append(importers, req.facts.starBarrels(all, importers)...)
+	uncacheable := firstReason(cf.UncacheableReason, facts.uncacheable)
+	if outside := req.paths.outsideModules(append(append([]string(nil), executed...), facts.modules...)); uncacheable == "" && len(outside) > 0 {
 		uncacheable = outsideRootReason(req.repoRoot, outside)
 	}
 	whole, jsonDeps := importers, []string(nil)
 	if hasCov {
 		whole, jsonDeps = req.paths.splitJSONReads(importers, cf.JSONReads)
 	}
-	raw := make([]string, 0, len(whole)+len(cf.FsReads)+1)
+	raw := make([]string, 0, len(whole)+len(cf.FsExists)+1)
 	raw = append(raw, whole...)
-	raw = append(raw, cf.FsReads...)
+	raw = append(raw, cf.FsExists...)
 	raw = append(raw, defaultSnapshotAbsPath(req.absTestPath))
-	raw = append(raw, facts...)
+	raw = append(raw, facts.modules...)
 	globs := collectTestGlobs(collectGlobsRequest{
 		repoRoot: req.repoRoot, absTestPath: req.absTestPath,
-		importers: importers, globIndex: req.globIndex, paths: req.paths,
+		importers: append(append([]string(nil), importers...), facts.sideEffects...), globIndex: req.globIndex, paths: req.paths,
 	})
+	code := make(map[string]struct{})
+	for _, dep := range append(req.paths.normalizeDeps(append(slices.Clone(importers), loaded...)), jsonDeps...) {
+		code[dep] = struct{}{}
+	}
 	return moduleDepsResult{
-		deps: append(req.paths.normalizeDeps(raw), jsonDeps...), globs: globs,
+		present: cf.FsPresent,
+		deps:    append(append(req.paths.normalizeDeps(raw), req.paths.accessDeps(cf, facts, req.absTestPath)...), jsonDeps...), globs: globs,
 		envVars: normalizeEnvKeys(cf.EnvReads), uncacheableReason: uncacheable, fallback: !hasCov,
+		modules: code,
 	}
 }
 
@@ -247,6 +255,56 @@ func pathWithin(dir, p string) bool {
 func hasPathSegment(p, segment string) bool {
 	sep := string(filepath.Separator)
 	return strings.HasSuffix(p, sep+segment) || strings.Contains(p, sep+segment+sep)
+}
+
+// accessDeps turns what a test and its modules learnt through the file system into marked
+// dependencies: the bytes they read, the directories they listed (the repository root counts
+// there), the types and modes they asked for and the symlinks they went through.
+func (r *realPaths) accessDeps(cf coverageFile, facts loadedFacts, absTestPath string) []string {
+	var out []string
+	add := func(paths []string, kind fingerprint.DepKind, rootCounts bool) {
+		for _, p := range paths {
+			rel := relSlashPath(r.repoRoot, r.resolve(p))
+			if rel == ".." || strings.HasPrefix(rel, "../") || (rel == "." && !rootCounts) {
+				continue
+			}
+			// The test file is already part of the key as source; its bytes are another input.
+			if p == absTestPath && kind != fingerprint.DepRaw {
+				continue
+			}
+			out = append(out, fingerprint.JoinDep(rel, kind))
+		}
+	}
+	add(cf.FsReads, fingerprint.DepRaw, false)
+	add(facts.reads, fingerprint.DepRaw, false)
+	add(cf.FsLists, fingerprint.DepPlain, true)
+	add(facts.lists, fingerprint.DepPlain, true)
+	add(cf.FsTrees, fingerprint.DepTree, true)
+	add(cf.FsModes, fingerprint.DepMode, false)
+	for _, p := range cf.FsLinks {
+		if rel, ok := r.linkPath(p); ok {
+			out = append(out, fingerprint.JoinDep(rel, fingerprint.DepLink))
+		}
+	}
+	sort.Strings(out)
+	return slices.Compact(out)
+}
+
+// linkPath names a path as the test wrote it, relative to the repository root, without
+// following the symlinks below the root: those are what the dependency is on.
+func (r *realPaths) linkPath(p string) (string, bool) {
+	rest := ""
+	for dir := filepath.Clean(p); ; {
+		if r.resolve(dir) == r.realRoot && rest != "" {
+			return filepath.ToSlash(rest), true
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return "", false
+		}
+		rest = filepath.Join(filepath.Base(dir), rest)
+		dir = parent
+	}
 }
 
 func (r *realPaths) normalizeDeps(absPaths []string) []string {
