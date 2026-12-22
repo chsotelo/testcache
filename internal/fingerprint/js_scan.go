@@ -1,13 +1,23 @@
 package fingerprint
 
-import "unicode/utf8"
+import (
+	"unicode"
+	"unicode/utf8"
+)
 
 func (l *jsLexer) stepIdent() {
 	end := scanJSIdentEnd(l.src, l.pos)
 	word := string(l.src[l.pos:end])
-	kind, hdr := classifyJSIdent(word, l.prevTok == tokDot, l.stmtHdr)
+	afterDot := l.prevTok == tokDot
+	kind, hdr := classifyJSIdent(word, afterDot, l.stmtHdr)
+	// "of" is a keyword after the binding of a for loop and a plain name anywhere else.
+	forOf := !afterDot && word == "of" && l.prevTok == tokExprEnd && l.inForHeader()
+	if forOf {
+		kind = tokExprOp
+	}
 	l.markTopLevelLine()
 	l.emitCodeTok(l.src[l.pos:end], kind, hdr)
+	l.doubt = !afterDot && !forOf && isContextualKeyword(word)
 	l.pos = end
 }
 
@@ -40,7 +50,7 @@ func classifyJSIdent(word string, afterDot bool, prevHdr string) (tokKind, strin
 	case "else", "do", "try", "finally":
 		return tokStart, ""
 	case "return", "throw", "case", "default", "delete", "void", "typeof",
-		"yield", "new", "in", "instanceof", "export", "break", "continue":
+		"yield", "new", "in", "instanceof", "export", "break", "continue", "debugger", "extends":
 		return tokExprOp, ""
 	default:
 		return tokExprEnd, ""
@@ -58,8 +68,23 @@ func (l *jsLexer) stepNumber() {
 }
 
 func (l *jsLexer) stepOperator() {
-	end, kind := scanJSOperator(l.src, l.pos, l.prevTok)
+	prev := l.prevTok
+	// After a line break "!", "++" and "--" are prefix operators: none of them continues the
+	// line before as a postfix one.
+	if l.trivia.hasNewline {
+		prev = tokStart
+	}
+	end, kind := scanJSOperator(l.src, l.pos, prev)
+	op := string(l.src[l.pos:end])
+	// After a "}" that may or may not end a value, "!", "++" and "--" may be either kind of
+	// operator, and the doubt passes on to what follows them.
+	unsure := l.doubt && (op == "!" || op == "++" || op == "--")
+	if unsure {
+		kind = tokExprOp
+	}
 	l.emitCodeTok(l.src[l.pos:end], kind, "")
+	// ">" may close the type arguments of a TypeScript expression.
+	l.doubt = unsure || op == ">" || op == ">>" || op == ">>>"
 	l.pos = end
 }
 
@@ -122,7 +147,29 @@ func isTwoCharOp(a, b byte) bool {
 		(a == '*' && b == '*') || (a == '<' && b == '<') || (a == '>' && b == '>')
 }
 
+// matchJSWhitespace matches what JavaScript treats as white space between tokens.
 func matchJSWhitespace(src []byte, pos int) (next int, hasNL bool, ok bool) {
+	i := pos
+	for {
+		j, nl, _ := matchJSXTextWhitespace(src, i)
+		hasNL = hasNL || nl
+		if j < len(src) && src[j] >= utf8.RuneSelf {
+			if r, size := utf8.DecodeRune(src[j:]); isJSSpaceRune(r) {
+				i = j + size
+				continue
+			}
+		}
+		return j, hasNL, j > pos
+	}
+}
+
+func isJSSpaceRune(r rune) bool {
+	return r == '\uFEFF' || r == '\u2028' || r == '\u2029' || unicode.Is(unicode.Zs, r)
+}
+
+// matchJSXTextWhitespace matches the white space JSX trims from text. Other Unicode spaces,
+// such as a non-breaking one, are text there.
+func matchJSXTextWhitespace(src []byte, pos int) (next int, hasNL bool, ok bool) {
 	i := pos
 	for i < len(src) {
 		b := src[i]
@@ -217,7 +264,10 @@ func scanJSIdentEnd(src []byte, pos int) int {
 			continue
 		}
 		if b >= 0x80 {
-			_, sz := utf8.DecodeRune(src[i:])
+			r, sz := utf8.DecodeRune(src[i:])
+			if isJSSpaceRune(r) {
+				break
+			}
 			i += sz
 			continue
 		}

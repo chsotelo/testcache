@@ -78,11 +78,11 @@ func (s *Store) LoadDiscovery(key string) *DiscoveryRecord {
 	p := s.discoveryPath(key)
 	var rec DiscoveryRecord
 	found, err := readJSON(p, &rec)
-	if err != nil || (found && (rec.FormatVersion != FormatVersion || rec.Key != key || rec.ProjectRoot == "")) {
+	if isCorrupt(err) || (found && (rec.FormatVersion != FormatVersion || rec.Key != key || rec.ProjectRoot == "")) {
 		_ = os.Remove(p)
 		return nil
 	}
-	if !found {
+	if err != nil || !found {
 		return nil
 	}
 	return &rec
@@ -112,11 +112,11 @@ func (s *Store) LoadLatestDiscovery(projectRoot string) *DiscoveryRecord {
 	p := s.latestDiscoveryPath(projectRoot)
 	var rec DiscoveryRecord
 	found, err := readJSON(p, &rec)
-	if err != nil || (found && (rec.FormatVersion != FormatVersion || rec.ProjectRoot != projectRoot)) {
+	if isCorrupt(err) || (found && (rec.FormatVersion != FormatVersion || rec.ProjectRoot != projectRoot)) {
 		_ = os.Remove(p)
 		return nil
 	}
-	if !found {
+	if err != nil || !found {
 		return nil
 	}
 	return &rec
@@ -128,11 +128,10 @@ func (s *Store) LoadTestMeta(testFile string) (*TestFileMeta, string) {
 	p := s.metaPath(testFile)
 	var meta TestFileMeta
 	found, err := readJSON(p, &meta)
-	if err != nil {
+	if isCorrupt(err) {
 		_ = os.Remove(p)
-		return nil, ""
 	}
-	if !found {
+	if err != nil || !found {
 		return nil, ""
 	}
 	if meta.FormatVersion != FormatVersion {

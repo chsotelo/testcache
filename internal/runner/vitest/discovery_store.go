@@ -61,20 +61,17 @@ func (e *runEnv) saveDiscovery(key string, items []listedFile) error {
 	if named {
 		projects = make([]string, 0, len(items))
 	}
-	absFiles := make([]string, 0, len(items))
 	for _, it := range items {
 		rel = append(rel, relSlashPath(e.proj.RepoRoot, it.File))
-		absFiles = append(absFiles, it.File)
 		if named {
 			projects = append(projects, it.ProjectName)
 		}
 	}
 	return e.store.SaveDiscovery(cache.DiscoveryRecord{
-		Key:           key,
-		ProjectRoot:   e.relProjectRoot(),
-		Files:         rel,
-		Projects:      projects,
-		CustomInclude: hasCustomTestInclude(e.proj.ProjectRoot, absFiles),
-		UpdatedAt:     time.Now().UTC(),
+		Key:         key,
+		ProjectRoot: e.relProjectRoot(),
+		Files:       rel,
+		Projects:    projects,
+		UpdatedAt:   time.Now().UTC(),
 	})
 }

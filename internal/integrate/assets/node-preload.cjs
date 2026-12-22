@@ -6,6 +6,23 @@
 // Rules: never break a Node process, never loop, never hide a failure. Any error on the way
 // to tc is written to stderr and to <cache dir>/preload-errors.log, and plain Vitest runs.
 'use strict';
+// describeNonNative returns why the file cannot be the tc binary, or '' when it looks like
+// one: a Mach-O or ELF header and more than a stub's size.
+function describeNonNative(fs, file) {
+  const minBytes = 256 * 1024;
+  const magics = ['7f454c46', 'feedface', 'feedfacf', 'cefaedfe', 'cffaedfe', 'cafebabe', 'bebafeca'];
+  const fd = fs.openSync(file, 'r');
+  try {
+    const head = Buffer.alloc(4);
+    const read = fs.readSync(fd, head, 0, head.length, 0);
+    const { size } = fs.fstatSync(fd);
+    if (read < head.length || !magics.includes(head.toString('hex'))) return 'no Mach-O or ELF header';
+    return size < minBytes ? `only ${size} bytes` : '';
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 (() => {
   try {
     const env = process.env;
@@ -30,12 +47,14 @@
       try {
         const dir = env.TESTCACHE_DIR || path.join(require('node:os').homedir(), '.cache', 'testcache');
         const file = path.join(dir, 'preload-errors.log');
-        fs.mkdirSync(dir, { recursive: true });
+        fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
         try {
+          // The log holds working directories: private, like the run log next to it.
+          fs.chmodSync(file, 0o600);
           if (fs.statSync(file).size > 256 * 1024) fs.renameSync(file, `${file}.1`);
         } catch {}
         const line = `${new Date().toISOString()} pid=${process.pid} cwd=${JSON.stringify(process.cwd())} ${what}${detail}\n`;
-        fs.appendFileSync(file, line);
+        fs.appendFileSync(file, line, { mode: 0o600 });
       } catch {}
     };
 
@@ -55,8 +74,23 @@
       return;
     }
 
+    // A failed execve does not throw on current Node: it aborts the process with a native
+    // trace. So a file that cannot be a program is refused before trying.
+    let notNative;
+    try {
+      notNative = describeNonNative(fs, tcBin);
+    } catch (err) {
+      logFailure(`tc cannot be read at ${tcBin}`, err);
+      return;
+    }
+    if (notNative) {
+      logFailure(`tc at ${tcBin} is not a native executable (${notNative})`);
+      return;
+    }
+
     const args = ['vitest', ...process.argv.slice(2)];
-    const childEnv = { ...env, TC_NODE_PRELOAD_ACTIVE: '1', TC_INVOKED_BY: 'node-preload' };
+    // TC_VITEST_ENTRY names the Vitest that was launched, which need not be the project's.
+    const childEnv = { ...env, TC_NODE_PRELOAD_ACTIVE: '1', TC_INVOKED_BY: 'node-preload', TC_VITEST_ENTRY: realEntry };
 
     if (typeof process.execve === 'function') {
       try {

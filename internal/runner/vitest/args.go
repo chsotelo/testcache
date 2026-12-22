@@ -1,6 +1,9 @@
 package vitest
 
-import "strings"
+import (
+	"regexp"
+	"strings"
+)
 
 type tcRunnerFlag string
 
@@ -9,7 +12,6 @@ const (
 	tcFlagNoRevalidate tcRunnerFlag = "--no-revalidate"
 	subcommandRun      tcRunnerFlag = "run"
 	subcommandRelated  tcRunnerFlag = "related"
-	flagRun            tcRunnerFlag = "--run"
 	// argsTerminator ends the options: Vitest ignores everything after a bare "--".
 	argsTerminator tcRunnerFlag = "--"
 )
@@ -22,9 +24,17 @@ type ParsedArgs struct {
 	HasReporter   bool
 	HasMaxWorkers bool
 	BypassCache   bool
-	NoCache       bool
-	NoRevalidate  bool
-	Positionals   []string
+	// BypassReason says which word made tc leave the run to Vitest.
+	BypassReason string
+	NoCache      bool
+	NoRevalidate bool
+	Positionals  []string
+	// SawRun is `run` or `--run`, WatchOff is `--watch=false`: either one makes Vitest run once.
+	SawRun   bool
+	WatchOff bool
+	// FullReport is set when a report is written to a file or a machine reads it, so it must
+	// list every file, replayed or not.
+	FullReport bool
 	// Related is `vitest related <sources> --run`: the tests to run are the ones that import a
 	// source, and the positionals are those sources instead of test filters.
 	Related        bool
@@ -40,233 +50,256 @@ type ParsedArgs struct {
 	ForwardFlags   []string
 	CacheableFlags []string
 	DiscoveryFlags []string
+	// majors are the Vitest majors that know every option given.
+	majors majorSet
 }
 
-var valueFlags = map[string]bool{
-	"-r": true, "--root": true,
-	"-c": true, "--config": true,
-	"-t": true, "--testNamePattern": true,
-	"--dir": true, "--reporter": true,
-	"--outputFile": true, "--mode": true,
-	"--pool": true, "--execArgv": true,
-	"--vmMemoryLimit": true, "--maxWorkers": true, "--max-workers": true,
-	"--environment": true, "--testTimeout": true, "--hookTimeout": true,
-	"--bail": true, "--retry": true, "--diff": true,
-	"--exclude": true, "--project": true,
-	"--slowTestThreshold": true, "--teardownTimeout": true,
-	"--maxConcurrency": true, "--attachmentsDir": true,
-	"--configLoader": true, "--tagsFilter": true,
-	"--shard": true, "--sequence": true,
-	// Vitest 5.
-	"-p": true, "--repeats": true, "--fsModuleCachePath": true,
-	"--browser": true, "--experimental": true,
-}
+// lineFilter is "file:12" or "file:12-20": Vitest then runs only part of the file.
+var lineFilter = regexp.MustCompile(`:\d+(-\d+)?$`)
 
-var bypassFlags = map[string]bool{
-	"--watch": true, "-w": true,
-	"--ui": true, "--help": true, "-h": true,
-	"--version": true, "-v": true,
-	"--clearCache": true, "--listTags": true,
-	"--mergeReports": true, "--update": true, "-u": true,
-	"--coverage": true, "--typecheck": true,
-	"--standalone": true,
-	"--no-isolate": true,
-	"--browser":    true,
-	// Vitest 5: Vitest picks the files from its own record of earlier runs, and tc would
-	// replay cached passes for files the user did not ask for.
-	"--lastFailed": true, "--sinceLastRun": true,
-	// A module served from Vitest's on-disk transform cache is invisible to tc.
-	"--fsModuleCache": true,
-}
-
-var bypassSubcommands = map[string]bool{
-	"watch": true, "bench": true, "list": true,
-	"typecheck": true, "init": true,
-}
-
-var nonCacheableKeyFlags = map[string]bool{
-	"--reporter": true, "--maxWorkers": true, "--max-workers": true,
-	"--no-color": true, "--color": true, "--clearScreen": true,
-	"--silent": true, "--hideSkippedTests": true,
-	// Only the exit code of a run that selects no file depends on it, never a file's result.
-	"--passWithNoTests": true,
-	// --project selects pairs the way --shard selects files: a full-run entry serves a
-	// filtered run, and the filter is applied to the discovered pairs, not hashed into the key.
-	"--project": true, "-p": true,
-}
-
-var discoveryRelevantFlags = map[string]bool{
-	"--dir": true, "--exclude": true, "--project": true, "-p": true,
-	"--mode": true, "--configLoader": true, "--tagsFilter": true, "--strictTags": true,
-}
-
-// ParseArgs separates tc flags, Vitest config/root overrides, and positional test targets.
-func ParseArgs(args []string) ParsedArgs {
-	out := ParsedArgs{Mode: "test"}
-	var scan argScan
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		if arg == string(argsTerminator) {
-			break
-		}
-		if scan.consumeWord(&out, arg) {
-			continue
-		}
-		if !strings.HasPrefix(arg, "-") {
-			out.addPositional(arg)
-			continue
-		}
-		i = parseFlag(&out, args, i)
+func (p *ParsedArgs) bypass(reason string) {
+	if !p.BypassCache {
+		p.BypassCache, p.BypassReason = true, reason
 	}
-	if out.Changed {
-		// Vitest narrows the filtered files to the affected ones; tc's related path takes no
-		// filters, and `related --changed` is not a combination tc models.
-		if out.Related || len(out.Positionals) > 0 {
-			out.BypassCache = true
-		}
-		out.Related = true
-	}
-	// Without run or --run, `vitest related` and `--changed` watch on a terminal: leave them
-	// to Vitest.
-	if out.Related && !scan.sawRun {
-		out.BypassCache = true
-	}
-	return out
+}
+
+// supports reports whether this Vitest version has every option given.
+func (p *ParsedArgs) supports(vitestVersion string) bool {
+	return p.majors&majorBit(vitestVersion) != 0
 }
 
 // argScan is what ParseArgs remembers between words.
 type argScan struct {
-	sawRun        bool
+	args          []string
+	next          int
 	sawSubcommand bool
+	seen          map[string]bool
 }
 
-// consumeWord handles the words that are neither Vitest flags nor filters: tc's own flags,
-// --run, and a subcommand in first position. It reports whether the word was one of them.
-func (s *argScan) consumeWord(out *ParsedArgs, arg string) bool {
-	switch arg {
-	case string(tcFlagNoCache):
-		out.NoCache = true
-		return true
-	case string(tcFlagNoRevalidate):
-		out.NoRevalidate = true
-		return true
-	case string(flagRun):
-		s.sawRun = true
-		return true
+// ParseArgs reads the arguments the way Vitest's own parser (cac) does, separating tc's
+// flags, the subcommand, the config and root overrides and the test filters.
+func ParseArgs(args []string) ParsedArgs {
+	out := ParsedArgs{Mode: "test", majors: majorsAll}
+	scan := argScan{args: args, seen: map[string]bool{}}
+	for scan.next < len(args) {
+		word := args[scan.next]
+		scan.next++
+		if word == string(argsTerminator) {
+			break
+		}
+		switch {
+		case word == string(tcFlagNoCache):
+			out.NoCache = true
+		case word == string(tcFlagNoRevalidate):
+			out.NoRevalidate = true
+		case len(word) > 1 && word[0] == '-':
+			scan.flag(&out, word)
+		default:
+			scan.word(&out, word)
+		}
 	}
-	if s.sawSubcommand || len(out.Positionals) > 0 || len(out.ForwardFlags) > 0 {
-		return false
-	}
-	switch {
-	case arg == string(subcommandRun):
-		s.sawRun = true
-	case arg == string(subcommandRelated):
-		out.Related = true
-	case bypassSubcommands[arg]:
-		out.BypassCache = true
-	default:
-		return false
-	}
-	s.sawSubcommand = true
-	return true
+	out.settle()
+	return out
 }
 
-// addPositional records a test filter, or a source file for `vitest related`.
-func (p *ParsedArgs) addPositional(arg string) {
-	if p.Related {
-		p.RelatedSources = append(p.RelatedSources, arg)
+func (p *ParsedArgs) settle() {
+	for _, filter := range p.Positionals {
+		if lineFilter.MatchString(filter) {
+			p.bypass("a file:line filter runs part of a file")
+		}
+	}
+	if p.Changed {
+		// Vitest narrows the filtered files to the affected ones; tc's related path takes no
+		// filters, and `related --changed` is not a combination tc models.
+		if p.Related || len(p.Positionals) > 0 {
+			p.bypass("--changed with filters or related")
+		}
+		p.Related = true
+	}
+	// Without run or --run, `vitest related` and `--changed` watch on a terminal: leave them
+	// to Vitest.
+	if p.Related && !p.SawRun {
+		p.bypass("related and --changed without --run")
+	}
+}
+
+// word takes a positional: the first one may name the subcommand.
+func (s *argScan) word(out *ParsedArgs, word string) {
+	if !s.sawSubcommand {
+		s.sawSubcommand = true
+		switch word {
+		case string(subcommandRun):
+			out.SawRun = true
+			return
+		case string(subcommandRelated):
+			out.Related = true
+			return
+		case "watch", "dev", "bench", "list", "typecheck", "init", "doctor", "complete":
+			out.bypass("the " + word + " subcommand")
+			return
+		}
+	}
+	if out.Related {
+		out.RelatedSources = append(out.RelatedSources, word)
 		return
 	}
-	p.Positionals = append(p.Positionals, arg)
+	out.Positionals = append(out.Positionals, word)
 }
 
-func parseFlag(out *ParsedArgs, args []string, i int) int {
-	arg := args[i]
-	name, val, hasEq := strings.Cut(arg, "=")
-	if name == "--changed" {
-		return parseChanged(out, args, i, val, hasEq)
+// flagWord is one option as given.
+type flagWord struct {
+	name, val string
+	// words are the arguments that spelled it, forwarded to Vitest as they are.
+	words   []string
+	negated bool
+}
+
+func (s *argScan) flag(out *ParsedArgs, word string) {
+	f, spec, ok := s.readFlag(word)
+	if !ok {
+		out.bypass("tc does not model " + word)
+		// The next word may be the unknown option's value: it must not be read as a filter.
+		return
 	}
-	if bypassFlags[name] {
-		out.BypassCache = true
+	if s.seen[f.name] && !spec.repeats {
+		out.bypass(word + " is given twice")
 	}
-	if name == "--reporter" {
+	s.seen[f.name] = true
+	out.majors &= spec.majors
+	if strings.HasPrefix(word, "-p") {
+		// Vitest has the -p alias of --project from version 5 on.
+		out.majors &= majorV5
+	}
+	applyFlag(out, f, spec)
+}
+
+// readFlag splits one option off the argument list, consuming its value.
+func (s *argScan) readFlag(word string) (flagWord, optSpec, bool) {
+	spelled, val, hasEq := strings.Cut(word, "=")
+	f := flagWord{words: []string{word}, val: val}
+	switch {
+	case strings.HasPrefix(spelled, "--no-"):
+		f.name, f.negated = camelCaseOption(spelled[len("--no-"):]), true
+	case strings.HasPrefix(spelled, "--"):
+		f.name = camelCaseOption(spelled[2:])
+	default:
+		f.name = shortOptions[spelled[1:]]
+	}
+	// --outputFile.<reporter>=<path> is the per-reporter form of --outputFile.
+	if strings.HasPrefix(f.name, "outputFile.") {
+		f.name = "outputFile"
+	}
+	spec, ok := vitestOptions[f.name]
+	// "--changed=" is read by applyChanged.
+	if !ok || (hasEq && val == "" && f.name != "changed") {
+		return f, spec, false
+	}
+	if f.negated {
+		f.val = "false"
+		return f, spec, spec.kind == optBool && !hasEq
+	}
+	if !hasEq && s.next < len(s.args) && s.takes(spec, s.args[s.next]) {
+		f.val = s.args[s.next]
+		f.words = append(f.words, f.val)
+		s.next++
+		hasEq = true
+	}
+	switch spec.kind {
+	case optValue:
+		return f, spec, hasEq
+	case optBool:
+		if !hasEq {
+			f.val = "true"
+		}
+		return f, spec, f.val == "true" || f.val == "false"
+	default:
+		return f, spec, true
+	}
+}
+
+// takes reports whether the word after an option is that option's value.
+func (s *argScan) takes(spec optSpec, next string) bool {
+	if spec.kind == optBool {
+		return next == "true" || next == "false"
+	}
+	return !strings.HasPrefix(next, "-")
+}
+
+// applyFlag records what one option means for tc.
+func applyFlag(out *ParsedArgs, f flagWord, spec optSpec) {
+	switch {
+	case spec.role == rolePassUnlessFalse && f.val != "false":
+		out.bypass("--" + f.name + " is not cached")
+	case strings.HasSuffix(f.name, "isolate") && f.val == "false":
+		out.bypass("isolation is off")
+	}
+	switch f.name {
+	case "config":
+		out.ConfigPath = f.val
+		return
+	case "root":
+		out.RootDir = f.val
+		return
+	case "run":
+		out.SawRun = f.val == "true"
+		if f.val != "true" {
+			out.bypass("--run=false watches")
+		}
+		return
+	case "shard":
+		shard, ok := parseShard(f.val)
+		if !ok {
+			// Vitest reports the malformed value itself.
+			out.bypass("malformed --shard")
+		}
+		out.Shard = shard
+		return
+	case "changed":
+		applyChanged(out, f)
+		return
+	case "watch":
+		out.WatchOff = f.val == "false"
+		if !out.WatchOff {
+			out.bypass("watch mode")
+		}
+	case "mode":
+		out.Mode = f.val
+	case "reporter":
 		out.HasReporter = true
-	}
-	if name == "--maxWorkers" || name == "--max-workers" {
+		out.FullReport = out.FullReport || !reportersOnConsole[f.val]
+	case "outputFile":
+		out.FullReport = true
+	case "maxWorkers":
 		out.HasMaxWorkers = true
 	}
-	consumedNext := false
-	if !hasEq && valueFlags[name] && i+1 < len(args) {
-		val = args[i+1]
-		i++
-		consumedNext = true
-	}
-	if name == "--shard" {
-		if s, ok := parseShard(val); ok {
-			out.Shard = s
-			return i
-		}
-		// Vitest reports the malformed value itself.
-		out.BypassCache = true
-	}
-	if name == "--isolate" && val == "false" {
-		out.BypassCache = true
-	}
-	switch name {
-	case "-c", "--config":
-		out.ConfigPath = val
-		return i
-	case "-r", "--root":
-		out.RootDir = val
-		return i
-	case "--mode":
-		if val != "" {
-			out.Mode = val
-		}
-	}
-	out.ForwardFlags = append(out.ForwardFlags, arg)
-	if consumedNext {
-		out.ForwardFlags = append(out.ForwardFlags, val)
-	}
-	appendFlagLists(out, flagRecord{name: name, arg: arg, val: val, consumedNext: consumedNext})
-	return i
+	appendFlagLists(out, f, spec)
 }
 
-// parseChanged reads `--changed [since]`. Like Vitest's CLI, it takes the next word as the
-// commit or branch unless that word is a flag. The flag is neither forwarded nor part of a
-// cache key: tc hands Vitest the changed files instead (see changedFiles).
-func parseChanged(out *ParsedArgs, args []string, i int, val string, hasEq bool) int {
-	if !hasEq && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
-		i++
-		val = args[i]
-	}
+// applyChanged reads `--changed [since]`. The flag is neither forwarded nor part of a cache
+// key: tc hands Vitest the changed files instead (see changedFiles).
+func applyChanged(out *ParsedArgs, f flagWord) {
 	switch {
-	case hasEq && val == "", val == "true", val == "false", val == "yes", val == "no":
+	case f.val == "true", f.val == "false", f.val == "yes", f.val == "no",
+		f.val == "" && strings.HasSuffix(f.words[0], "="):
 		// Vitest reads these spellings in ways tc does not model: leave them to Vitest.
-		out.BypassCache = true
+		out.bypass("--changed=" + f.val)
 	}
 	out.Changed = true
-	out.ChangedSince = val
-	return i
+	out.ChangedSince = f.val
 }
 
-type flagRecord struct {
-	name, arg, val string
-	consumedNext   bool
-}
-
-func appendFlagLists(out *ParsedArgs, f flagRecord) {
-	if discoveryRelevantFlags[f.name] {
-		out.DiscoveryFlags = append(out.DiscoveryFlags, f.arg)
-		if f.consumedNext {
-			out.DiscoveryFlags = append(out.DiscoveryFlags, f.val)
-		}
+func appendFlagLists(out *ParsedArgs, f flagWord, spec optSpec) {
+	out.ForwardFlags = append(out.ForwardFlags, f.words...)
+	if spec.discovery {
+		out.DiscoveryFlags = append(out.DiscoveryFlags, f.words...)
 	}
-	if !nonCacheableKeyFlags[f.name] {
-		if f.consumedNext {
-			out.CacheableFlags = append(out.CacheableFlags, f.name+"="+f.val)
-		} else {
-			out.CacheableFlags = append(out.CacheableFlags, f.arg)
-		}
+	// reporter and outputFile shape the report, never a result.
+	if spec.role == roleNoKey || f.name == "reporter" || f.name == "outputFile" || f.name == "watch" {
+		return
 	}
+	if len(f.words) > 1 {
+		out.CacheableFlags = append(out.CacheableFlags, f.words[0]+"="+f.words[1])
+		return
+	}
+	out.CacheableFlags = append(out.CacheableFlags, f.words[0])
 }

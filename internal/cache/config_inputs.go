@@ -48,11 +48,11 @@ func (s *Store) LoadConfigInputs(key string) *ConfigInputs {
 	p := s.configInputsPath(key)
 	var rec ConfigInputs
 	found, err := readJSON(p, &rec)
-	if err != nil || (found && (rec.FormatVersion != FormatVersion || rec.Key != key)) {
+	if isCorrupt(err) || (found && (rec.FormatVersion != FormatVersion || rec.Key != key)) {
 		_ = os.Remove(p)
 		return nil
 	}
-	if !found {
+	if err != nil || !found {
 		return nil
 	}
 	touchIfStale(p, time.Now())

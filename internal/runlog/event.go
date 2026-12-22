@@ -77,6 +77,8 @@ const (
 	EventMissingResults      EventCode = "missing_results"
 	EventStaticGraphFallback EventCode = "static_graph_fallback"
 	EventStaleEntry          EventCode = "stale_entry"
+	EventStaleInconclusive   EventCode = "stale_inconclusive"
+	EventConfigWarning       EventCode = "config_warning"
 	EventQuarantineFailed    EventCode = "quarantine_failed"
 	EventLockReleaseFailed   EventCode = "lock_release_failed"
 	EventTempCleanupFailed   EventCode = "temp_cleanup_failed"

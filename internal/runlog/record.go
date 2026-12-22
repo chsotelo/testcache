@@ -181,6 +181,11 @@ func ReadInvoker() Invoker {
 	}
 }
 
+// Failed reports whether tc itself ended the run with an error, usage errors included.
+func (r Record) Failed() bool {
+	return r.Error != "" || r.HasAnomaly(AnomalyInternalError)
+}
+
 // HasAnomaly reports whether the record carries the given code.
 func (r Record) HasAnomaly(code AnomalyCode) bool {
 	for _, a := range r.Anomalies {

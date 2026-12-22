@@ -10,16 +10,22 @@ import (
 	"time"
 )
 
-const statModTimeCutoff = 2 * time.Second
+// statSettle is how old a file's last change must be before its digest is remembered: a
+// second write within the timestamp's resolution would look like the first.
+const statSettle = 2 * time.Second
 
-// FileHashEntry records a cached SHA-256 digest keyed by file size and mtime.
+// FileHashEntry records a cached SHA-256 digest with the identity of the file it was read
+// from. A program can restore size and mtime; it cannot set ctime.
 type FileHashEntry struct {
 	Size      int64  `json:"size"`
 	MtimeNano int64  `json:"mtimeNano"`
+	CtimeNano int64  `json:"ctimeNano,omitempty"`
+	Inode     uint64 `json:"inode,omitempty"`
 	SHA256    string `json:"sha256"`
 }
 
-// FileHashCache accelerates repeated SHA-256 hashing of files by (path, size, mtime).
+// FileHashCache accelerates repeated SHA-256 hashing of files by (path, size, mtime, ctime,
+// inode).
 type FileHashCache struct {
 	path    string
 	mu      sync.Mutex
@@ -51,7 +57,7 @@ func LoadFileHashCache(path string) (*FileHashCache, error) {
 }
 
 // HashFile returns the SHA-256 hex digest of absPath, reusing cached hashes when
-// size and mtime match (and the file is older than the mtime precision cutoff).
+// the file's identity matches (and it last changed longer ago than statSettle).
 func (c *FileHashCache) HashFile(absPath string) (string, error) {
 	return c.hashCached(absPath, absPath, func() (string, error) {
 		return sha256File(absPath)
@@ -76,14 +82,21 @@ func (c *FileHashCache) hashCached(absPath, cacheKey string, computeFn func() (s
 	if err != nil {
 		return "", fmt.Errorf("stat %s: %w", absPath, err)
 	}
-	size := info.Size()
-	mtime := info.ModTime()
-	mtimeNano := mtime.UnixNano()
+	changed := ChangeTime(info)
+	current := FileHashEntry{
+		Size:      info.Size(),
+		MtimeNano: info.ModTime().UnixNano(),
+		CtimeNano: changed.UnixNano(),
+		Inode:     inode(info),
+	}
+	// Without a change time nothing says the content is the same, so nothing is reused.
+	settled := !changed.IsZero() && time.Since(changed) >= statSettle && time.Since(info.ModTime()) >= statSettle
 
 	c.mu.Lock()
 	cached, ok := c.entries[cacheKey]
 	c.mu.Unlock()
-	if ok && cached.Size == size && cached.MtimeNano == mtimeNano && time.Since(mtime) >= statModTimeCutoff {
+	current.SHA256 = cached.SHA256
+	if ok && settled && cached == current {
 		return cached.SHA256, nil
 	}
 
@@ -92,21 +105,19 @@ func (c *FileHashCache) hashCached(absPath, cacheKey string, computeFn func() (s
 		return "", err
 	}
 
-	if time.Since(mtime) >= statModTimeCutoff {
+	if settled {
+		current.SHA256 = digest
 		c.mu.Lock()
-		c.entries[cacheKey] = FileHashEntry{
-			Size:      size,
-			MtimeNano: mtimeNano,
-			SHA256:    digest,
-		}
+		c.entries[cacheKey] = current
 		c.dirty = true
 		c.mu.Unlock()
 	}
 	return digest, nil
 }
 
-// blobKeyPrefix marks the entries that map a git blob id to the digest of that content.
-const blobKeyPrefix = "blob\x00"
+// blobKeyPrefix marks the entries that map a git blob id to the digest of that content. "2"
+// leaves behind the pairs recorded without checking that the content hashes to the id.
+const blobKeyPrefix = "blob2\x00"
 
 // LookupBlobDigest returns the digest recorded for a git blob id.
 func (c *FileHashCache) LookupBlobDigest(blobID string) (string, bool) {

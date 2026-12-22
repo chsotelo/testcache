@@ -18,9 +18,17 @@ import (
 	"github.com/chsotelo/testcache/internal/runner"
 )
 
+// envPrintEntry makes the test binary, standing in for tc behind the Node preload, print
+// the Vitest entry it was given.
+const envPrintEntry = "TC_TEST_PRINT_ENTRY"
+
 // TestMain lets the test binary stand in for tc when startAlert re-executes it as the
 // detached alert helper.
 func TestMain(m *testing.M) {
+	if os.Getenv(envPrintEntry) != "" && len(os.Args) > 1 && os.Args[1] == string(cmdVitest) {
+		fmt.Print("entry=" + os.Getenv("TC_VITEST_ENTRY"))
+		os.Exit(0)
+	}
 	if len(os.Args) > 1 && os.Args[1] == string(cmdAlertExec) {
 		os.Exit(runAlertExec(os.Args[2:]))
 	}

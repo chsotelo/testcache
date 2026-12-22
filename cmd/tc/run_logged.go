@@ -29,8 +29,9 @@ type runInvocation struct {
 	execute func(ctx context.Context, opts runner.RunOptions) (int, error)
 }
 
-// executeLoggedRun runs the invocation, falls back to plain Vitest if tc itself panics, and
-// appends exactly one line to the run log. The exit code is always the test run's.
+// executeLoggedRun runs the invocation, falls back to plain Vitest if tc itself panics (verify
+// fails instead), and appends exactly one line to the run log. The exit code of `tc vitest` is
+// always the test run's.
 func executeLoggedRun(inv runInvocation) int {
 	started := time.Now()
 	trace := openRunTrace(inv, started)
@@ -39,7 +40,11 @@ func executeLoggedRun(inv runInvocation) int {
 	defer stop()
 
 	out := runGuarded(ctx, inv, trace, log)
-	if out.panicMsg != "" {
+	switch {
+	case out.panicMsg == "":
+	case inv.command == cmdVerify:
+		out = failUnfinishedVerify(trace, log, out)
+	default:
 		out = fallbackToPlainVitest(ctx, inv, trace, log, out)
 	}
 	code := reportRunOutcome(inv.stderr, inv.label, out)
@@ -61,7 +66,7 @@ func openRunTrace(inv runInvocation, started time.Time) (trace *runlog.Trace) {
 		Mode:          inv.mode,
 		InvokedBy:     runlog.ReadInvoker(),
 		Cwd:           inv.workDir,
-		Argv:          append([]string{programName, string(inv.command)}, inv.args...),
+		Argv:          runlog.MaskArgv(append([]string{programName, string(inv.command)}, inv.args...)),
 		Env:           runlog.Environment{OS: runtime.GOOS, Arch: runtime.GOARCH, CI: isCI()},
 	})
 	defer func() {
@@ -75,7 +80,7 @@ func openRunTrace(inv runInvocation, started time.Time) (trace *runlog.Trace) {
 		trace.SetMode(runlog.ModeDisabled)
 	}
 	repoRoot := resolveRepoRoot(inv.workDir)
-	trace.SetRepo(repoRoot, cache.ComputeRepoID(repoRoot))
+	trace.SetRepo(repoRoot, cache.ComputeRepoID(cache.ResolveRepoIdentity(repoRoot)))
 	return trace
 }
 
@@ -112,6 +117,15 @@ func runGuarded(ctx context.Context, inv runInvocation, trace *runlog.Trace, log
 		code, err := inv.execute(ctx, opts)
 		return runOutcome{code: code, err: err}
 	})
+}
+
+// failUnfinishedVerify turns a panic during `tc verify` into a failure. Passing tests say
+// nothing about the cached entries, so neither plain Vitest nor its exit code can stand in
+// for a comparison that did not finish.
+func failUnfinishedVerify(trace *runlog.Trace, log *runlog.Logger, failed runOutcome) runOutcome {
+	trace.AddAnomaly(runlog.AnomalyInternalError, failed.panicMsg)
+	log.Error(runlog.EventPanic, "internal error; the cache was NOT verified", runlog.AttrError, failed.panicMsg)
+	return runOutcome{code: exitCodeFailure}
 }
 
 // fallbackToPlainVitest keeps the user's test run alive after a tc panic. If Vitest had

@@ -3,6 +3,7 @@ package fingerprint
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -25,7 +26,10 @@ func TestRawHashIsOneSchemeAndUsesTheBlobTable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	clean := &GitState{RepoRoot: dir, TrackedBlobs: map[string]string{"data.json": "blob-1"}, LoadedAt: time.Now()}
+	// The table only learns a blob whose id is the hash of the content, and only for a file
+	// last changed before the snapshot.
+	blob, _, _ := strings.Cut(blobIDAndDigest([]byte(`{"a":1}`), 40), " ")
+	clean := &GitState{RepoRoot: dir, TrackedBlobs: map[string]string{"data.json": blob}, LoadedAt: time.Now().Add(time.Minute)}
 	dirty := &GitState{RepoRoot: dir, TrackedBlobs: map[string]string{"data.json": "blob-0"}, DirtyExact: map[string]struct{}{"data.json": {}}, LoadedAt: time.Now()}
 
 	asClean, err := NewHasher(dir, clean, files).HashFile(path)
@@ -37,7 +41,7 @@ func TestRawHashIsOneSchemeAndUsesTheBlobTable(t *testing.T) {
 	if asClean != asDirty || asClean != asUnknown {
 		t.Fatalf("one content must have one hash: clean=%s dirty=%s no-git=%s", asClean, asDirty, asUnknown)
 	}
-	if digest, ok := files.LookupBlobDigest("blob-1"); !ok || rawHashPrefix+digest != asClean {
+	if digest, ok := files.LookupBlobDigest(blob); !ok || rawHashPrefix+digest != asClean {
 		t.Fatalf("the blob table must learn the digest of a clean file: %q %v", digest, ok)
 	}
 	if err := os.Remove(path); err != nil {

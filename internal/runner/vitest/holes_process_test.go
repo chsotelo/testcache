@@ -24,7 +24,7 @@ func buildTcBinary(t *testing.T) string {
 		t.Fatal(err)
 	}
 	tcBin := filepath.Join(t.TempDir(), "tc")
-	buildCmd := exec.Command("go", "build", "-o", tcBin, "./cmd/tc")
+	buildCmd := exec.Command("go", "build", testBuildFlags, "-o", tcBin, "./cmd/tc")
 	buildCmd.Dir = repoRoot
 	if out, err := buildCmd.CombinedOutput(); err != nil {
 		t.Fatalf("build tc: %v\n%s", err, out)

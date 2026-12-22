@@ -26,7 +26,7 @@ it('kills its worker', async () => {
 	if code == 0 {
 		t.Fatalf("a crashed worker must fail the run:\n%s", out)
 	}
-	if fixtureDirName() == "fixture-vitest3" {
+	if fixtureMajor() == 3 {
 		// Vitest 3 writes no report at all after a crash, so no total may be claimed.
 		if !strings.Contains(out, "1 given to Vitest, which reported no result") || strings.Contains(out, "[tc total") {
 			t.Fatalf("a run without a report must say so and print no total:\n%s", out)

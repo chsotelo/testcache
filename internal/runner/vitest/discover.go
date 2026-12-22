@@ -33,7 +33,14 @@ type ProjectInfo struct {
 	ViteEntry         string
 	VitestConfigEntry string
 	BaseConfigFile    string
-	ProjectFiles      []cache.DepHash
+	// ConfigMissing is set when --config names no file: Vitest resolves or reports it itself.
+	ConfigMissing bool
+	// RunDir is the directory Vitest runs in: the caller's, as without tc.
+	RunDir string
+	// LinkedDirs is set when --root goes through a symlink, so the paths Vitest filters on
+	// are not the real ones.
+	LinkedDirs   bool
+	ProjectFiles []cache.DepHash
 }
 
 type toolingResolution struct {
@@ -55,6 +62,7 @@ func InspectProject(workDir string, parsed ParsedArgs) (ProjectInfo, error) {
 			projRoot = filepath.Join(workDir, parsed.RootDir)
 		}
 	}
+	linked := resolveRealPath(projRoot) != filepath.Clean(projRoot) && parsed.RootDir != ""
 	projRoot = resolveRealPath(projRoot)
 	repoRoot := fingerprint.FindRepoRoot(projRoot)
 
@@ -63,8 +71,11 @@ func InspectProject(workDir string, parsed ParsedArgs) (ProjectInfo, error) {
 		return ProjectInfo{}, err
 	}
 
-	baseCfg := resolveBaseConfig(workDir, projRoot, parsed.ConfigPath)
+	baseCfg, configFound := resolveBaseConfig(projRoot, parsed.ConfigPath, tools.vitestVersion)
 	return ProjectInfo{
+		ConfigMissing:     !configFound,
+		RunDir:            resolveRealPath(workDir),
+		LinkedDirs:        linked,
 		ProjectRoot:       projRoot,
 		RepoRoot:          repoRoot,
 		VitestBin:         tools.vitestBin,
@@ -206,24 +217,40 @@ func readPackageVersion(pkgJSON string) string {
 	return parsed.Version
 }
 
-func resolveBaseConfig(workDir, projRoot, cliConfig string) string {
+// vitestConfigNames are the config files Vitest looks for, in its order of preference.
+func vitestConfigNames() []string {
+	var names []string
+	for _, stem := range []string{"vitest.config", "vite.config"} {
+		for _, ext := range []string{".ts", ".mts", ".cts", ".js", ".mjs", ".cjs"} {
+			names = append(names, stem+ext)
+		}
+	}
+	return names
+}
+
+// resolveBaseConfig finds the config file Vitest would load for this root: --config resolved
+// against the root, or else the first standard name in the root (Vitest 5) or in the root and
+// its parents (Vitest 3 and 4). found is false only when --config names no file.
+func resolveBaseConfig(projRoot, cliConfig, vitestVersion string) (path string, found bool) {
 	if cliConfig != "" {
-		if filepath.IsAbs(cliConfig) {
-			return resolveRealPath(cliConfig)
+		p := cliConfig
+		if !filepath.IsAbs(p) {
+			p = filepath.Join(projRoot, p)
 		}
-		return resolveRealPath(filepath.Join(workDir, cliConfig))
+		if !fileExists(p) {
+			return "", false
+		}
+		return resolveRealPath(p), true
 	}
-	candidates := []string{
-		"vitest.config.ts", "vitest.config.mts", "vitest.config.cts",
-		"vitest.config.js", "vitest.config.mjs", "vitest.config.cjs",
-		"vite.config.ts", "vite.config.mts", "vite.config.cts",
-		"vite.config.js", "vite.config.mjs", "vite.config.cjs",
-	}
-	for _, name := range candidates {
-		p := filepath.Join(projRoot, name)
-		if fileExists(p) {
-			return resolveRealPath(p)
+	walkUp := majorBit(vitestVersion) != majorV5
+	for dir := projRoot; ; dir = filepath.Dir(dir) {
+		for _, name := range vitestConfigNames() {
+			if p := filepath.Join(dir, name); fileExists(p) {
+				return resolveRealPath(p), true
+			}
+		}
+		if !walkUp || filepath.Dir(dir) == dir {
+			return "", true
 		}
 	}
-	return ""
 }

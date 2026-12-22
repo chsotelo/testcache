@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"sort"
 	"time"
 
@@ -20,6 +21,11 @@ type VerifyReport struct {
 	AgreeingEntries int
 	StaleFiles      []string
 	NewFailures     []string
+	// Unverified are the files Vitest was given and reported nothing about.
+	Unverified []string
+	// Inconclusive names files that have a cached pass and failed while their inputs
+	// changed during the run: that says nothing about the cache.
+	Inconclusive []string
 }
 
 // Verify runs selected test files uncached, compares outcomes to cached entries for the
@@ -35,6 +41,10 @@ func (r *Runner) Verify(ctx context.Context, opts runner.RunOptions) (VerifyRepo
 	if err != nil {
 		return VerifyReport{}, 1, err
 	}
+	if !parsed.supports(env.proj.VitestVersion) || env.proj.ConfigMissing {
+		return VerifyReport{}, 2, runner.MarkUsageError(errors.New("verify: vitest does not have an option given, or --config names no file"))
+	}
+	defer env.releaseGuard(env.openCache())
 	defer env.saveFileHashes()
 	env.attachTrace(opts.Trace)
 
@@ -77,29 +87,33 @@ func (r *Runner) runAndCompareVerify(ctx context.Context, req verifyExecRequest)
 		if st.uncacheable != "" {
 			continue
 		}
-		if _, quarantined := req.env.quarantine.lookupEntry(relRepo); !quarantined {
+		if _, quarantined := req.env.quarantine.listed(relRepo); !quarantined {
 			req.env.lookupCachedEntry(st)
 		}
 	}
 	toRun := collectPathsToRun(states, selected.excluded)
 	req.env.traceFileCounts(traceCounts{discovered: len(toRun), run: len(toRun), misses: states})
+	window := openRunWindow(req.env, states)
 	proc, err := runVitestProcess(ctx, missedRunRequest{
 		env: req.env, parsed: req.parsed, toRun: toRun, misses: states, opts: req.opts,
 	})
 	if proc.runDir != "" {
 		defer req.env.removeRunDir(proc.runDir)
+		ingestScriptEvents(req.env.log, filepath.Join(proc.runDir, scriptEventsFile))
 	}
 	if err != nil {
 		return VerifyReport{}, proc.exitCode, err
 	}
 	rep, err := compareVerifyReport(verifyCompareRequest{
-		env: req.env, states: states, reportPath: proc.reportPath, stderr: req.opts.Stderr,
+		env: req.env, parsed: req.parsed, window: window, states: states,
+		reportPath: proc.reportPath, stderr: req.opts.Stderr,
 	})
 	if err != nil {
 		return VerifyReport{}, 1, err
 	}
+	rep.Unverified = filesWithoutResult(proc.reportPath, states)
 	printVerifyReport(req.opts.Stdout, rep)
-	if len(rep.StaleFiles) > 0 || len(rep.NewFailures) > 0 || proc.exitCode != 0 {
+	if len(rep.StaleFiles) > 0 || len(rep.NewFailures) > 0 || len(rep.Unverified) > 0 || len(rep.Inconclusive) > 0 || proc.exitCode != 0 {
 		if proc.exitCode != 0 {
 			return rep, proc.exitCode, nil
 		}
@@ -110,6 +124,8 @@ func (r *Runner) runAndCompareVerify(ctx context.Context, req verifyExecRequest)
 
 type verifyCompareRequest struct {
 	env        *runEnv
+	parsed     ParsedArgs
+	window     *runWindow
 	states     []*targetState
 	reportPath string
 	stderr     io.Writer
@@ -142,11 +158,13 @@ func compareVerifyReport(req verifyCompareRequest) (VerifyReport, error) {
 				rep.AgreeingEntries++
 				continue
 			}
-			rep.StaleFiles = append(rep.StaleFiles, st.relPath)
-			if err := quarantineStaleTest(quarantineRequest{
-				env: req.env, st: st, failedTests: mod.FailedTests,
-			}); err != nil {
-				req.env.logQuarantineFailure(st, err)
+			inconclusive := recordStaleFailure(staleFailure{
+				env: req.env, parsed: req.parsed, window: req.window, st: st, failedTests: mod.FailedTests,
+			})
+			if inconclusive != "" {
+				rep.Inconclusive = append(rep.Inconclusive, st.relPath)
+			} else {
+				rep.StaleFiles = append(rep.StaleFiles, st.relPath)
 			}
 			continue
 		}
@@ -161,6 +179,7 @@ func compareVerifyReport(req verifyCompareRequest) (VerifyReport, error) {
 	}
 	sort.Strings(rep.StaleFiles)
 	sort.Strings(rep.NewFailures)
+	sort.Strings(rep.Inconclusive)
 	return rep, nil
 }
 
@@ -175,5 +194,11 @@ func printVerifyReport(w io.Writer, rep VerifyReport) {
 	}
 	for _, f := range rep.NewFailures {
 		fmt.Fprintf(w, "  failed (no cache entry): %s\n", f)
+	}
+	for _, f := range rep.Unverified {
+		fmt.Fprintf(w, "  not verified (vitest reported no result): %s\n", f)
+	}
+	for _, f := range rep.Inconclusive {
+		fmt.Fprintf(w, "  inconclusive (inputs changed during the run): %s\n", f)
 	}
 }

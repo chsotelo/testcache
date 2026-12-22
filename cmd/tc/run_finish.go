@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"syscall"
@@ -95,28 +96,49 @@ func startAlert(req alertStart) {
 	if err != nil || cfg.AlertCommand == "" {
 		return
 	}
-	self, err := os.Executable()
-	if err == nil {
-		helper := exec.Command(self, string(cmdAlertExec), cfg.AlertCommand, string(req.line))
-		helper.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-		if err = helper.Start(); err == nil {
-			_ = helper.Process.Release()
-			return
-		}
+	if err := launchAlertHelper(req, cfg.AlertCommand); err != nil {
+		req.log.SaveAlertFailure(fmt.Errorf("alertCommand could not start: %w", err))
 	}
-	req.log.SaveAlertFailure(fmt.Errorf("alertCommand could not start: %w", err))
 }
 
-// runAlertExec is the detached helper behind startAlert: `tc alert-exec <command> <line>`.
+// launchAlertHelper starts the detached helper with the log line on its standard input.
+func launchAlertHelper(req alertStart, command string) error {
+	self, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	payload, err := req.log.OpenPayload(req.line)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = payload.Close() }() // the helper holds its own descriptor
+	helper := exec.Command(self, string(cmdAlertExec), command)
+	helper.Stdin = payload
+	helper.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if err := helper.Start(); err != nil {
+		return err
+	}
+	return helper.Process.Release()
+}
+
+// maxAlertLineBytes bounds what the helper reads; a log line is at most 32 KiB.
+const maxAlertLineBytes = 64 << 10
+
+// runAlertExec is the detached helper behind startAlert: `tc alert-exec <command>`, with the
+// log line on stdin.
 func runAlertExec(args []string) int {
-	if len(args) != 2 {
+	if len(args) != 1 {
 		return exitCodeUsage
+	}
+	line, err := io.ReadAll(io.LimitReader(os.Stdin, maxAlertLineBytes))
+	if err != nil {
+		return exitCodeFailure
 	}
 	baseDir, err := config.CacheBaseDir()
 	if err != nil {
 		return exitCodeFailure
 	}
-	req := runlog.AlertRequest{Command: args[0], Line: []byte(args[1]), Timeout: runlog.AlertTimeout}
+	req := runlog.AlertRequest{Command: args[0], Line: line, Timeout: runlog.AlertTimeout}
 	if err := runlog.OpenLog(baseDir).ExecuteAlert(req); err != nil {
 		return exitCodeFailure
 	}

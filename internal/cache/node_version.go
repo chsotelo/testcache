@@ -77,7 +77,7 @@ func ForgetNodeVersion(baseDir string, bin NodeBinary) {
 func readNodeVersions(cachePath string) map[string]NodeVersionEntry {
 	var loaded map[string]NodeVersionEntry
 	found, err := readJSON(cachePath, &loaded)
-	if err != nil || (found && loaded == nil) {
+	if isCorrupt(err) || (found && loaded == nil) {
 		_ = os.Remove(cachePath)
 		return make(map[string]NodeVersionEntry)
 	}

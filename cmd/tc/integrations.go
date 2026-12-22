@@ -48,7 +48,7 @@ func planScriptShell(shellArgs []string, workDir string) (plan integrate.ScriptS
 		}
 	}()
 	plan = integrate.PlanScriptShell(shellArgs)
-	if plan.Rewrite && !integrate.ResolvesProjectVitest(workDir) {
+	if plan.Rewrite && (plan.RunsPackageScript(workDir) || !integrate.ResolvesProjectVitest(workDir)) {
 		return integrate.ScriptShellPlan{}
 	}
 	return plan

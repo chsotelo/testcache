@@ -19,19 +19,24 @@ func (r *Runner) runPassthrough(ctx context.Context, workDir string, opts runner
 
 // runVitestUncached hands the arguments to the project's Vitest without any tc machinery.
 func runVitestUncached(ctx context.Context, workDir string, opts runner.RunOptions) (int, error) {
-	repoRoot := fingerprint.FindRepoRoot(workDir)
-	tools, err := resolveVitestTooling(workDir, repoRoot)
-	if err != nil {
-		return 1, err
-	}
 	filtered := make([]string, 0, len(opts.Args))
 	for _, a := range opts.Args {
 		if a != string(tcFlagNoCache) && a != string(tcFlagNoRevalidate) {
 			filtered = append(filtered, a)
 		}
 	}
+	program := "node"
+	if entry, foreign := requestedVitest(workDir, ParseArgs(opts.Args).RootDir); foreign {
+		filtered = append([]string{entry}, filtered...)
+	} else {
+		tools, err := resolveVitestTooling(workDir, fingerprint.FindRepoRoot(workDir))
+		if err != nil {
+			return 1, err
+		}
+		program = tools.vitestBin
+	}
 	// Watch and UI modes read the terminal, so the child stays in tc's foreground process group.
-	cmd := exec.CommandContext(ctx, tools.vitestBin, filtered...)
+	cmd := exec.CommandContext(ctx, program, filtered...)
 	cmd.Dir = workDir
 	cmd.Stdout = opts.Stdout
 	cmd.Stderr = opts.Stderr

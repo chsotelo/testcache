@@ -3,52 +3,27 @@ package vitest
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os/exec"
 	"regexp"
 	"sort"
 	"strings"
-
-	"github.com/chsotelo/testcache/internal/cache"
 )
 
-func computeDiscoveryKey(env *runEnv, parsed ParsedArgs, candidates []string) string {
-	h := sha256.New()
-	writeHashField(h, "fmt", cache.FormatVersion)
-	writeHashField(h, "projRoot", relSlashPath(env.proj.RepoRoot, env.proj.ProjectRoot))
-	writeHashField(h, "vitestVer", env.proj.VitestVersion)
-	writeHashField(h, "nodeVer", env.nodeVer)
-	for _, pf := range env.proj.ProjectFiles {
-		writeHashField(h, "projFile", pf.Path+"\x00"+pf.Hash)
-	}
-	for _, f := range parsed.DiscoveryFlags {
-		writeHashField(h, "flag", f)
-	}
-	for _, ep := range env.envPairs {
-		if ep.Set {
-			writeHashField(h, "env1", ep.Key+"="+ep.Value)
-		} else {
-			writeHashField(h, "env0", ep.Key)
-		}
-	}
-	for _, c := range candidates {
-		writeHashField(h, "cand", relSlashPath(env.proj.ProjectRoot, c))
-	}
-	return hex.EncodeToString(h.Sum(nil))
-}
-
-func queryVitestFiles(ctx context.Context, env *runEnv, parsed ParsedArgs) ([]listedFile, error) {
-	args := []string{"list", "--filesOnly", "--json"}
+func queryVitestFiles(ctx context.Context, env *runEnv, parsed ParsedArgs, filters []string) ([]listedFile, error) {
+	args := []string{"list", "--filesOnly"}
+	args = append(args, rootArgs(env.proj)...)
 	if env.proj.BaseConfigFile != "" && parsed.ConfigPath != "" {
 		args = append(args, "--config", env.proj.BaseConfigFile)
 	}
 	args = append(args, parsed.DiscoveryFlags...)
+	args = append(args, filters...)
+	// Last on purpose: --json takes the next word as a file to write the list into.
+	args = append(args, "--json")
 
 	cmd := exec.Command(env.proj.VitestBin, args...)
-	cmd.Dir = env.proj.ProjectRoot
+	cmd.Dir = env.proj.RunDir
 	// Discovery is tc's own Vitest call: no integration may route it back into tc.
 	cmd.Env = buildChildEnv()
 	var stdout, stderr bytes.Buffer
@@ -58,16 +33,28 @@ func queryVitestFiles(ctx context.Context, env *runEnv, parsed ParsedArgs) ([]li
 		if ctx.Err() != nil {
 			return nil, fmt.Errorf("vitest list stopped: %w", ctx.Err())
 		}
-		msg := toolFailureMessage(stderr.String())
-		if msg == "" {
-			msg = toolFailureMessage(stdout.String())
-		}
-		if msg == "" {
-			msg = err.Error()
-		}
-		return nil, listError{detail: msg}
+		return nil, listError{detail: failureDetail(stderr.String(), stdout.String(), err)}
 	}
 	return parseVitestListJSON(stdout.Bytes())
+}
+
+// rootArgs names the project root to a Vitest that runs in another directory.
+func rootArgs(proj ProjectInfo) []string {
+	if proj.RunDir == proj.ProjectRoot {
+		return nil
+	}
+	return []string{"--root=" + proj.ProjectRoot}
+}
+
+// failureDetail condenses why a Node process of tc's failed.
+func failureDetail(stderr, stdout string, err error) string {
+	if msg := toolFailureMessage(stderr); msg != "" {
+		return msg
+	}
+	if msg := toolFailureMessage(stdout); msg != "" {
+		return msg
+	}
+	return err.Error()
 }
 
 // listError is a failure of `vitest list`. It is a problem of the project (a config that does

@@ -5,13 +5,21 @@
 #   ./scripts/uninstall.sh --keep-binary  remove the integrations only
 set -euo pipefail
 
-INSTALL_DIR="${PREFIX:-$HOME/.local}/bin"
+# The installed copy lives in <prefix>/lib/testcache and removes that prefix. A copy run from a
+# checkout or a release archive uses PREFIX, like the installer.
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+case "$SCRIPT_DIR" in
+  */lib/testcache) BASE="${SCRIPT_DIR%/lib/testcache}" ;;
+  *) BASE="${PREFIX:-$HOME/.local}" ;;
+esac
+INSTALL_DIR="$BASE/bin"
 TC_BIN="$INSTALL_DIR/tc"
 TC_SHELL="$INSTALL_DIR/tc-shell"
-PRELOAD="${PREFIX:-$HOME/.local}/lib/testcache/node-preload.cjs"
+LIB_DIR="$BASE/lib/testcache"
+PRELOAD="$LIB_DIR/node-preload.cjs"
 ZSHENV="${ZDOTDIR:-$HOME}/.zshenv"
-BLOCK_BEGIN="# >>> testcache (tc) >>>"
-BLOCK_END="# <<< testcache (tc) <<<"
+# shellcheck source=scripts/rcblock.sh
+. "$SCRIPT_DIR/rcblock.sh"
 
 keep_binary=0
 case "${1:-}" in
@@ -20,11 +28,12 @@ case "${1:-}" in
   *) echo "usage: $0 [--keep-binary]" >&2; exit 2 ;;
 esac
 
+# Both files are checked before either is changed.
 for rc in "$ZSHENV" "$HOME/.bashrc"; do
-  if [ -f "$rc" ] && grep -qF "$BLOCK_BEGIN" "$rc"; then
-    tmp="$(mktemp)"
-    awk -v b="$BLOCK_BEGIN" -v e="$BLOCK_END" '$0==b{skip=1} !skip{print} $0==e{skip=0}' "$rc" > "$tmp"
-    mv -f "$tmp" "$rc"
+  check_rc "$rc" || exit 1
+done
+for rc in "$ZSHENV" "$HOME/.bashrc"; do
+  if remove_block "$rc"; then
     echo "Removed the tc block from $rc (open a new shell, or: unset pnpm_config_script_shell)"
   fi
 done
@@ -36,7 +45,7 @@ if command -v npm >/dev/null 2>&1; then
   if [ -f "$npmrc" ]; then
     current="$(sed -n 's/^[[:space:]]*script-shell[[:space:]]*=[[:space:]]*//p' "$npmrc" | tail -1)"
   fi
-  if [ "$current" = "$TC_SHELL" ]; then
+  if [ -n "$current" ] && { [ "$current" = "$TC_SHELL" ] || [ "$current" -ef "$TC_SHELL" ]; }; then
     npm config delete script-shell --location=user
     echo "Removed script-shell from the user .npmrc"
   fi
@@ -69,7 +78,19 @@ fi
 if [ "$keep_binary" -eq 1 ]; then
   exit 0
 fi
-for target in "$TC_SHELL" "$TC_BIN" "$(dirname "$PRELOAD")/uninstall.sh"; do
+# Shells opened before now still name tc-shell as their script shell. Like the preload, it
+# stays as a tiny file that does what it did without tc.
+if [ -e "$TC_SHELL" ] || [ -L "$TC_SHELL" ]; then
+  tmp="$(mktemp "$INSTALL_DIR/.tc-shell.XXXXXX")"
+  printf '%s\n' '#!/bin/sh' \
+    '# tc was removed. This keeps package scripts working in shells opened before that.' \
+    '# Delete it once those shells are closed.' \
+    'exec /bin/sh "$@"' > "$tmp"
+  chmod 755 "$tmp"
+  mv -f "$tmp" "$TC_SHELL"
+  echo "Replaced $TC_SHELL with a pass-through to /bin/sh (delete it once every shell opened before now is closed)"
+fi
+for target in "$TC_BIN" "$LIB_DIR/uninstall.sh" "$LIB_DIR/rcblock.sh"; do
   if [ -e "$target" ] || [ -L "$target" ]; then
     rm -f "$target"
     echo "Removed $target"

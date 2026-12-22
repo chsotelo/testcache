@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -53,10 +54,34 @@ func (l Log) ExecuteAlert(req AlertRequest) error {
 	return err
 }
 
+// OpenPayload returns a file holding line, already unlinked, to be the standard input of the
+// detached alert helper: a command line has a size limit and shows in the process list.
+func (l Log) OpenPayload(line []byte) (*os.File, error) {
+	if err := l.ensurePrivateDir(); err != nil {
+		return nil, fmt.Errorf("create run log dir: %w", err)
+	}
+	f, err := os.CreateTemp(l.Dir, "alert-*.tmp")
+	if err != nil {
+		return nil, fmt.Errorf("create alert payload: %w", err)
+	}
+	_ = os.Remove(f.Name())
+	if _, err := f.Write(line); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("write alert payload: %w", err)
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("rewind alert payload: %w", err)
+	}
+	return f, nil
+}
+
 // SaveAlertFailure remembers an alert failure for the next run to report.
 func (l Log) SaveAlertFailure(failure error) {
-	_ = os.MkdirAll(l.Dir, 0o755)
-	_ = os.WriteFile(filepath.Join(l.Dir, alertErrorFile), []byte(failure.Error()+"\n"), 0o644)
+	_ = l.ensurePrivateDir()
+	p := filepath.Join(l.Dir, alertErrorFile)
+	_ = os.WriteFile(p, []byte(failure.Error()+"\n"), privateFileMode)
+	tightenMode(p, privateFileMode)
 }
 
 // TakeAlertFailure returns the failure of an earlier alertCommand, once, or "".

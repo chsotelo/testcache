@@ -22,6 +22,9 @@ const (
 	pretestMarker      = "pretest.marker"
 	// e2eFileAge backdates the copied fixture so tc does not treat it as just edited.
 	e2eFileAge = time.Minute
+	// noFreshMargin builds tc with the run-window margin at zero: the change time of a
+	// fixture copied just before the run cannot be backdated.
+	noFreshMargin = "-ldflags=-X github.com/chsotelo/testcache/internal/runner/vitest.freshInputMarginOverride=0s"
 )
 
 // builtTC is a real tc binary with its tc-shell link, as scripts/install.sh lays them out.
@@ -37,7 +40,7 @@ func buildTC(t *testing.T) builtTC {
 		t.Fatal(err)
 	}
 	bin := builtTC{tc: filepath.Join(dir, programName), shell: filepath.Join(dir, shellShimName)}
-	if out, err := exec.Command("go", "build", "-o", bin.tc, ".").CombinedOutput(); err != nil {
+	if out, err := exec.Command("go", "build", noFreshMargin, "-o", bin.tc, ".").CombinedOutput(); err != nil {
 		t.Fatalf("go build: %v\n%s", err, out)
 	}
 	if err := os.Symlink(programName, bin.shell); err != nil {
@@ -358,8 +361,18 @@ func TestClaudeHookSubcommand(t *testing.T) {
 		t.Fatalf("the hook must print one line of JSON: %v\n%s", err, got)
 	}
 	updated := response.HookSpecificOutput.UpdatedInput
-	wantCommand := "cd proj && TC_INVOKED_BY=claude-hook tc vitest run a.test.ts"
-	if response.HookSpecificOutput.HookEventName != "PreToolUse" || updated["command"] != wantCommand || updated["timeout"] != float64(5000) {
+	// The hook names the binary that answered: a bare "tc" may not be on PATH.
+	self, err := filepath.EvalSymlinks(bin.tc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	command, _ := updated["command"].(string)
+	rest, found := strings.CutPrefix(command, "cd proj && TC_INVOKED_BY=claude-hook ")
+	called, args, _ := strings.Cut(rest, " ")
+	if real, err := filepath.EvalSymlinks(called); !found || err != nil || real != self || args != "vitest run a.test.ts" {
+		t.Fatalf("unexpected command %q (binary %s)", command, self)
+	}
+	if response.HookSpecificOutput.HookEventName != "PreToolUse" || updated["timeout"] != float64(5000) {
 		t.Fatalf("unexpected hook output: %s", got)
 	}
 	if got := runHook(config.EnvDisable + "=1"); got != "" {

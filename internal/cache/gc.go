@@ -1,6 +1,7 @@
 package cache
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"sort"
@@ -16,6 +17,7 @@ const (
 	gcStampName      = "gc.stamp"
 	gcInterval       = 24 * time.Hour
 	staleTempCutoff  = time.Hour
+	clockSkewMargin  = time.Minute
 	runTempPrefix    = "run-"
 	atomicTempPrefix = ".tmp-"
 )
@@ -58,6 +60,7 @@ func (s *Store) RunGC(opts GCOptions) (GCResult, error) {
 
 	res := GCResult{}
 	s.cleanStaleTempFiles(now)
+	s.removeUnusedLocks(now)
 
 	candidates, fixedBytes := s.collectGCCandidates()
 	var survivors []gcCandidate
@@ -90,7 +93,7 @@ func (s *Store) RunGC(opts GCOptions) (GCResult, error) {
 		}
 	}
 	stamp := filepath.Join(s.RepoDir, gcStampName)
-	if err := WriteFileAtomic(stamp, []byte(now.UTC().Format(time.RFC3339)+"\n"), 0o644); err != nil {
+	if err := WriteFileAtomic(stamp, []byte(now.UTC().Format(time.RFC3339)+"\n"), filePerm); err != nil {
 		// Without the stamp the next run collects again instead of waiting a day.
 		s.Log.With(runlog.ComponentGC).Warn(runlog.EventCacheWriteFailed, "could not save the gc stamp", "path", stamp, "error", err)
 	}
@@ -99,6 +102,11 @@ func (s *Store) RunGC(opts GCOptions) (GCResult, error) {
 
 // idleTrashPrefix names a repository directory being removed, so no run ever opens it.
 const idleTrashPrefix = ".trash-"
+
+func isTrashName(name string) bool {
+	repo, ok := strings.CutPrefix(name, idleTrashPrefix)
+	return ok && isRepoDirName(repo)
+}
 
 // RemoveIdleRepositories deletes the cache directories of repositories not used for maxAge,
 // except keep: a repository that was deleted or moved has no run left to collect its cache.
@@ -126,10 +134,9 @@ func RemoveIdleRepositories(baseDir, keep string, maxAge time.Duration, now time
 		if !item.IsDir() || name == keep || !isRepoDirName(name) || now.Sub(lastUse(dir)) <= maxAge {
 			continue
 		}
-		trash := filepath.Join(baseDir, idleTrashPrefix+name)
-		err := os.Rename(dir, trash)
-		if err == nil {
-			err = os.RemoveAll(trash)
+		err := removeRepoDir(baseDir, name)
+		if errors.Is(err, ErrCacheInUse) {
+			continue
 		}
 		if err != nil {
 			log.With(runlog.ComponentGC).Warn(runlog.EventIdleRepoFailed, "could not remove the cache of an unused repository", "dir", dir, "error", err)
@@ -170,8 +177,12 @@ func lastUse(dir string) time.Time {
 // MaybeRunOpportunisticGC runs non-blocking GC at most once every 24 hours.
 func (s *Store) MaybeRunOpportunisticGC(maxBytes int64, maxAgeDays int) (GCResult, bool) {
 	stampPath := filepath.Join(s.RepoDir, gcStampName)
-	if info, err := os.Stat(stampPath); err == nil && time.Since(info.ModTime()) < gcInterval {
-		return GCResult{}, false
+	if info, err := os.Stat(stampPath); err == nil {
+		// A stamp from the future (the clock was set back) must not stop collection until
+		// the clock catches up.
+		if age := time.Since(info.ModTime()); age > -clockSkewMargin && age < gcInterval {
+			return GCResult{}, false
+		}
 	}
 	res, err := s.RunGC(GCOptions{
 		MaxBytes: maxBytes,
@@ -251,6 +262,33 @@ func evictLRU(survivors []gcCandidate, totalBytes, maxBytes int64) (int, int64, 
 		}
 	}
 	return removedFiles, removedBytes, survivors[idx:]
+}
+
+// removeUnusedLocks deletes the per-key and discovery lock files nobody holds: every new key
+// leaves one behind. Each is deleted while held, and whoever was about to lock it notices
+// that its file is gone and creates a new one (see lock.Acquire).
+func (s *Store) removeUnusedLocks(now time.Time) {
+	items, err := os.ReadDir(s.LocksDir())
+	if err != nil {
+		return
+	}
+	for _, item := range items {
+		name := item.Name()
+		perKey := strings.HasPrefix(name, "key-") || strings.HasPrefix(name, "discover-")
+		if !perKey || !strings.HasSuffix(name, ".lock") {
+			continue
+		}
+		if info, err := item.Info(); err != nil || now.Sub(info.ModTime()) <= staleTempCutoff {
+			continue
+		}
+		path := filepath.Join(s.LocksDir(), name)
+		guard, free, err := lock.TryAcquire(path)
+		if err != nil || !free {
+			continue
+		}
+		_ = os.Remove(path)
+		s.releaseLock(guard, "unused "+name)
+	}
 }
 
 func (s *Store) cleanStaleTempFiles(now time.Time) {

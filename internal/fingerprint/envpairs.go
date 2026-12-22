@@ -28,7 +28,7 @@ const (
 // TCOwnEnvKeys are set by tc and its integrations for themselves. They are removed from the
 // environment of the Vitest tc starts (or constant there), so a test never sees them vary.
 func TCOwnEnvKeys() []string {
-	return []string{"TC_INVOKED_BY", "TC_NODE_PRELOAD_ACTIVE", "TC_DISABLE"}
+	return []string{"TC_INVOKED_BY", "TC_NODE_PRELOAD_ACTIVE", "TC_DISABLE", "TC_VITEST_ENTRY"}
 }
 
 // ReadEnvNames returns the names of the variables a test started by tc can list, sorted and
@@ -61,6 +61,10 @@ func readEnvNames(prefix string) string {
 
 // LookupEnvValue reads one recorded key: a real variable, or the list of names for EnvNamesKey.
 func LookupEnvValue(key string) (string, bool) {
+	if key == NodeOptionsKey {
+		pair := nodeOptionsPair()
+		return pair.Value, pair.Set
+	}
 	if key == EnvNamesKey {
 		return ReadEnvNames(), true
 	}
@@ -110,7 +114,9 @@ func CollectAllowlistedEnv(extraKeys []string) []EnvPair {
 			keys[name] = struct{}{}
 		}
 	}
-	pairs := make([]EnvPair, 0, len(keys)+1)
+	delete(keys, NodeOptionsKey)
+	pairs := make([]EnvPair, 0, len(keys)+2)
+	pairs = append(pairs, nodeOptionsPair())
 	for k := range keys {
 		v, ok := os.LookupEnv(k)
 		pairs = append(pairs, EnvPair{Key: k, Value: v, Set: ok})

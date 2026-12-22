@@ -56,48 +56,10 @@ func (l Log) rotatedPath(n int) string {
 	return fmt.Sprintf("%s.%d", l.livePath(), n)
 }
 
-// EncodeLine renders rec as one newline-terminated JSON line, trimming argv when it is huge.
-func EncodeLine(rec Record) ([]byte, error) {
-	if rec.Anomalies == nil {
-		rec.Anomalies = []Anomaly{}
-	}
-	line, err := json.Marshal(rec)
-	if err != nil {
-		return nil, fmt.Errorf("encode run record: %w", err)
-	}
-	if len(line) > maxLineBytes {
-		rec.Argv = trimArgv(rec.Argv)
-		rec.Error = cutText(rec.Error, maxArgBytes)
-		if line, err = json.Marshal(rec); err != nil {
-			return nil, fmt.Errorf("encode run record: %w", err)
-		}
-	}
-	return append(line, '\n'), nil
-}
-
-func trimArgv(argv []string) []string {
-	out := make([]string, 0, maxArgvItems+1)
-	for i, a := range argv {
-		if i == maxArgvItems {
-			out = append(out, fmt.Sprintf("...(+%d)", len(argv)-maxArgvItems))
-			break
-		}
-		out = append(out, cutText(a, maxArgBytes))
-	}
-	return out
-}
-
-func cutText(s string, limit int) string {
-	if len(s) <= limit {
-		return s
-	}
-	return s[:limit] + "..."
-}
-
 // AppendLine adds one line to the log with a single O_APPEND write, rotating first when the
 // live file is over MaxBytes. Appends and rotations are serialized by a kernel flock.
 func (l Log) AppendLine(line []byte) error {
-	if err := os.MkdirAll(l.Dir, 0o755); err != nil {
+	if err := l.ensurePrivateDir(); err != nil {
 		return fmt.Errorf("create run log dir: %w", err)
 	}
 	guard, err := lock.Acquire(filepath.Join(l.Dir, lockFileName), nil)
@@ -110,10 +72,13 @@ func (l Log) AppendLine(line []byte) error {
 	if info, err := os.Stat(l.livePath()); err == nil && info.Size() > l.MaxBytes {
 		l.rotateFiles()
 	}
-	f, err := os.OpenFile(l.livePath(), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	l.tightenFiles()
+	f, err := os.OpenFile(l.livePath(), os.O_APPEND|os.O_CREATE|os.O_WRONLY, privateFileMode)
 	if err != nil {
 		return fmt.Errorf("open run log: %w", err)
 	}
+	// An earlier version created it readable by others. Best effort: its directory is private.
+	_ = f.Chmod(0o600)
 	if _, err := f.Write(line); err != nil {
 		_ = f.Close()
 		return fmt.Errorf("append run log: %w", err)
@@ -135,10 +100,48 @@ func (l Log) rotateFiles() {
 }
 
 // ReadRepoHistory returns the most recent runs of one repository, oldest first. It reads at
-// most the last 512 KiB of the live file and decodes only that repository's lines, newest
-// first, until historyLimit of them are found: cheap enough for every run to do.
+// most the last 512 KiB of the log, going back into the rotated files while the newer ones
+// are shorter than that, and decodes only that repository's lines, newest first, until
+// historyLimit of them are found: cheap enough for every run to do.
 func (l Log) ReadRepoHistory(repoID string) ([]Record, error) {
-	f, err := os.Open(l.livePath())
+	marker, err := json.Marshal(repoID)
+	if err != nil {
+		return nil, fmt.Errorf("encode repo id: %w", err)
+	}
+	var out []Record
+	budget := tailBytes
+	paths := []string{l.livePath()}
+	for n := 1; n <= rotatedFiles; n++ {
+		paths = append(paths, l.rotatedPath(n))
+	}
+	for _, p := range paths {
+		if budget <= 0 || len(out) >= historyLimit {
+			break
+		}
+		data, err := readTail(p, budget)
+		if err != nil {
+			return nil, err
+		}
+		budget -= int64(len(data))
+		lines := bytes.Split(data, []byte("\n"))
+		for i := len(lines) - 1; i >= 0 && len(out) < historyLimit; i-- {
+			// A line cut in half by the offset, or not of this repository, is skipped.
+			if !bytes.Contains(lines[i], marker) {
+				continue
+			}
+			var rec Record
+			if json.Unmarshal(lines[i], &rec) == nil && rec.RepoID == repoID {
+				out = append(out, rec)
+			}
+		}
+	}
+	slices.Reverse(out)
+	return out, nil
+}
+
+// readTail returns at most the last limit bytes of path; a missing file is empty.
+func readTail(path string, limit int64) ([]byte, error) {
+	f, err := os.Open(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, nil
@@ -150,29 +153,12 @@ func (l Log) ReadRepoHistory(repoID string) ([]Record, error) {
 	if err != nil {
 		return nil, fmt.Errorf("stat run log: %w", err)
 	}
-	offset := max(info.Size()-tailBytes, 0)
+	offset := max(info.Size()-limit, 0)
 	data, err := io.ReadAll(io.NewSectionReader(f, offset, info.Size()-offset))
 	if err != nil {
 		return nil, fmt.Errorf("read run log: %w", err)
 	}
-	marker, err := json.Marshal(repoID)
-	if err != nil {
-		return nil, fmt.Errorf("encode repo id: %w", err)
-	}
-	lines := bytes.Split(data, []byte("\n"))
-	var out []Record
-	for i := len(lines) - 1; i >= 0 && len(out) < historyLimit; i-- {
-		// A line cut in half by the offset, or not of this repository, is skipped.
-		if !bytes.Contains(lines[i], marker) {
-			continue
-		}
-		var rec Record
-		if json.Unmarshal(lines[i], &rec) == nil && rec.RepoID == repoID {
-			out = append(out, rec)
-		}
-	}
-	slices.Reverse(out)
-	return out, nil
+	return data, nil
 }
 
 // ReadAll returns every run still on disk, oldest first, across the rotated files.

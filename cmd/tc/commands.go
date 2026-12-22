@@ -190,6 +190,9 @@ func runGC(args []string, workDir string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	store.Log = runlog.NewLogger(nil, stderr, config.IsVerbose())
+	for _, warning := range cfg.Warnings {
+		store.Log.With(runlog.ComponentSetup).Warn(runlog.EventConfigWarning, warning)
+	}
 	res, err := store.RunGC(cache.GCOptions{
 		MaxBytes: cfg.MaxCacheBytes,
 		MaxAge:   time.Duration(cfg.MaxAgeDays) * 24 * time.Hour,

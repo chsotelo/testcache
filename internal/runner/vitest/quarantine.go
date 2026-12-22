@@ -22,30 +22,66 @@ const (
 )
 
 type quarantineIndex struct {
-	mu     sync.RWMutex
-	byFile map[string]cache.QuarantineEntry
+	mu sync.RWMutex
+	// byPair is keyed like pairKey; an entry without a project is under the file alone.
+	byPair map[string]cache.QuarantineEntry
+	// unknown is set when the list could not be read: every file is then held back.
+	unknown bool
 }
+
+// quarantineUnknownReason explains a file held back because the list could not be read.
+const quarantineUnknownReason = "the quarantine list could not be read, so no file is taken from the cache"
 
 func loadQuarantineIndex(store *cache.Store) *quarantineIndex {
+	idx := &quarantineIndex{byPair: make(map[string]cache.QuarantineEntry)}
 	entries, err := store.LoadQuarantine()
-	if err != nil || len(entries) == 0 {
-		return &quarantineIndex{byFile: make(map[string]cache.QuarantineEntry)}
+	if err != nil {
+		idx.unknown = true
+		store.Log.With(runlog.ComponentQuarantine).Warn(runlog.EventQuarantineFailed,
+			quarantineUnknownReason, runlog.AttrError, err)
+		return idx
 	}
-	m := make(map[string]cache.QuarantineEntry, len(entries))
 	for _, e := range entries {
-		m[e.TestFile] = e
+		idx.byPair[quarantineKey(e)] = e
 	}
-	return &quarantineIndex{byFile: m}
+	return idx
 }
 
-func (idx *quarantineIndex) lookupEntry(relRepo string) (cache.QuarantineEntry, bool) {
+// quarantineKey is the pairKey of an entry.
+func quarantineKey(e cache.QuarantineEntry) string {
+	if e.Project == "" {
+		return e.TestFile
+	}
+	return e.Project + "\x00" + e.TestFile
+}
+
+// lookupEntry reports whether the pair must run without the cache.
+func (idx *quarantineIndex) lookupEntry(pair string) (cache.QuarantineEntry, bool) {
+	if e, ok := idx.listed(pair); ok {
+		return e, true
+	}
+	if idx != nil && idx.unknown {
+		return cache.QuarantineEntry{Reason: quarantineUnknownReason}, true
+	}
+	return cache.QuarantineEntry{}, false
+}
+
+// listed reports whether the pair is on the list: under its own project, or under its file
+// alone, which covers every project.
+func (idx *quarantineIndex) listed(pair string) (cache.QuarantineEntry, bool) {
 	if idx == nil {
 		return cache.QuarantineEntry{}, false
 	}
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
-	e, ok := idx.byFile[relRepo]
-	return e, ok
+	if e, ok := idx.byPair[pair]; ok {
+		return e, true
+	}
+	if _, file, named := strings.Cut(pair, "\x00"); named {
+		e, ok := idx.byPair[file]
+		return e, ok
+	}
+	return cache.QuarantineEntry{}, false
 }
 
 func (idx *quarantineIndex) recordEntry(entry cache.QuarantineEntry) {
@@ -54,10 +90,10 @@ func (idx *quarantineIndex) recordEntry(entry cache.QuarantineEntry) {
 	}
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
-	if idx.byFile == nil {
-		idx.byFile = make(map[string]cache.QuarantineEntry)
+	if idx.byPair == nil {
+		idx.byPair = make(map[string]cache.QuarantineEntry)
 	}
-	idx.byFile[entry.TestFile] = entry
+	idx.byPair[quarantineKey(entry)] = entry
 }
 
 func shouldRevalidate(rate float64, randFn func() float64) bool {
@@ -108,6 +144,7 @@ func quarantineStaleTest(req quarantineRequest) error {
 	relRepo := relSlashPath(req.env.proj.RepoRoot, req.st.absPath)
 	entry := cache.QuarantineEntry{
 		TestFile:    relRepo,
+		Project:     req.st.project.name,
 		Date:        time.Now().UTC().Format(time.RFC3339),
 		FailedTests: failed,
 		Reason:      string(quarantineReasonText),
@@ -129,6 +166,9 @@ func (e *runEnv) logQuarantineFailure(st *targetState, err error) {
 }
 
 func formatQuarantineExplainReason(entry cache.QuarantineEntry) string {
+	if entry.Reason == quarantineUnknownReason {
+		return entry.Reason
+	}
 	base := "quarantined: " + string(quarantineReasonText)
 	if len(entry.FailedTests) > 0 {
 		return fmt.Sprintf("%s (failing tests: %s)", base, strings.Join(entry.FailedTests, ", "))
@@ -150,12 +190,13 @@ func (r *Runner) ListQuarantine(workDir string) ([]cache.QuarantineEntry, error)
 		return nil, err
 	}
 	for i := range entries {
-		entries[i].TestFile = displayQuarantinePath(repoRoot, resolved, entries[i].TestFile)
+		entries[i].TestFile = displayPath(displayQuarantinePath(repoRoot, resolved, entries[i].TestFile), entries[i].Project)
 	}
 	return entries, nil
 }
 
 // ClearQuarantine removes target from quarantine for the repository containing workDir.
+// target is a file, released in every project, or "[project] file" as the list shows it.
 func (r *Runner) ClearQuarantine(workDir, target string) (string, bool, error) {
 	resolved := resolveRealPath(workDir)
 	repoRoot := fingerprint.FindRepoRoot(resolved)
@@ -174,7 +215,28 @@ func (r *Runner) ClearQuarantine(workDir, target string) (string, bool, error) {
 			return displayQuarantinePath(repoRoot, resolved, cand), true, nil
 		}
 	}
+	if project, file, ok := splitProjectLabel(target); ok {
+		for _, cand := range quarantineTargetCandidates(repoRoot, resolved, file) {
+			removed, err := store.RemoveQuarantinePair(project, cand)
+			if err != nil {
+				return "", false, err
+			}
+			if removed {
+				return displayPath(displayQuarantinePath(repoRoot, resolved, cand), project), true, nil
+			}
+		}
+	}
 	return filepath.ToSlash(filepath.Clean(target)), false, nil
+}
+
+// splitProjectLabel reads "[project] file", the form displayPath prints.
+func splitProjectLabel(target string) (project, file string, ok bool) {
+	rest, ok := strings.CutPrefix(target, "[")
+	if !ok {
+		return "", "", false
+	}
+	project, file, ok = strings.Cut(rest, "] ")
+	return project, file, ok && project != "" && file != ""
 }
 
 func displayQuarantinePath(repoRoot, workDir, relRepo string) string {

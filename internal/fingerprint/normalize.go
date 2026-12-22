@@ -192,7 +192,8 @@ func normalizeCSS(src []byte) NormalizeResult {
 			if isMeaningfulComment(body) {
 				trivia.emit(&out, src[pos:end], true)
 			} else {
-				trivia.addComment(containsNewline(body))
+				// A CSS comment is not white space, whatever line breaks it holds.
+				trivia.addComment(false)
 			}
 			pos = end
 			continue

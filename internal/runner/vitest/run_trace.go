@@ -149,23 +149,15 @@ func LocateBinary(workDir string) string {
 	return resolveRealPath(bin)
 }
 
-// RunPlain runs the project's Vitest once with the given tc arguments and none of tc's
-// machinery: no cache, no hooks, no locks. It serves TC_DISABLE and the fallback after a tc
-// panic. Arguments that select another Vitest mode (watch, UI, ...) are passed as they are.
+// RunPlain runs Vitest with the given tc arguments and none of tc's machinery: no cache, no
+// hooks, no locks. It serves TC_DISABLE and the fallback after a tc panic. Where Vitest
+// would not watch, a command without a subcommand is given "run"; everything else is passed
+// as it is, so Vitest does what it would do without tc.
 func RunPlain(ctx context.Context, opts runner.RunOptions) (int, error) {
+	workDir := resolveRealPath(opts.WorkDir)
 	parsed := ParseArgs(opts.Args)
-	if !parsed.BypassCache && !parsed.Related && !startsWithRunSubcommand(opts.Args) {
+	if !parsed.BypassCache && !parsed.Related && !parsed.SawRun && !vitestWouldWatch(parsed, workDir) {
 		opts.Args = append([]string{string(subcommandRun)}, opts.Args...)
 	}
-	return runVitestUncached(ctx, resolveRealPath(opts.WorkDir), opts)
-}
-
-func startsWithRunSubcommand(args []string) bool {
-	for _, a := range args {
-		if a == string(tcFlagNoCache) || a == string(tcFlagNoRevalidate) {
-			continue
-		}
-		return a == string(subcommandRun)
-	}
-	return false
+	return runVitestUncached(ctx, workDir, opts)
 }

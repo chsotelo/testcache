@@ -4,22 +4,13 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import vm from 'node:vm';
 
-const GLOB_KEY = Symbol.for('testcache.importGlobs');
 const CONFIG_LOAD_KEY = Symbol.for('testcache.configLoad');
-const FACTS_KEY = Symbol.for('testcache.moduleFacts');
 const ENV_USE_KEY = 'testcache.envUse';
 // Set by tc's own integrations to label the run log; never an input of the project config.
 const TC_LABEL_ENV = 'TC_INVOKED_BY';
 const FILE_URL_PREFIX = 'file:';
 const DATA_URL_PREFIX = 'data:';
 const PARENT_POLL_MS = 250;
-const MOCKS_DIR = '__mocks__';
-const MOCK_OBJECTS = new Set(['vi', 'vitest']);
-const MOCK_METHODS = new Set(['mock', 'doMock']);
-// Modules worth parsing: import.meta.glob, a bare `import 'x'`, or a vi.mock/vi.doMock call.
-const TRACKED_SYNTAX = /import\.meta\.glob|\bimport\s*(?:['"]|\{\s*\}\s*from)|\b(?:mock|doMock)\s*\(/;
-const INVALID_AST_VAL = Symbol('invalid');
-const JS_TS_EXTS = new Set(['.js', '.jsx', '.mjs', '.cjs', '.ts', '.tsx', '.mts', '.cts']);
 
 const projectRoot = process.env.TESTCACHE_PROJECT_ROOT || process.cwd();
 
@@ -57,8 +48,19 @@ if (!viteEntry) {
 }
 
 const viteMod = await import(/* @vite-ignore */ viteEntry);
-const { loadConfigFromFile, parseSync, parseAstAsync, transformWithEsbuild } = viteMod;
+const { loadConfigFromFile } = viteMod;
 const { defineConfig } = await import(/* @vite-ignore */ vitestConfigEntry);
+
+const ownDir = path.dirname(fileURLToPath(import.meta.url));
+const ownRequire = createRequire(import.meta.url);
+const { createAnalysisPlugins } = await import(/* @vite-ignore */ pathToFileURL(path.join(ownDir, 'analysis.mjs')).href);
+// Only the run observes the main process: discovery reads the same config.
+const mainHooks = process.env.TESTCACHE_REPORT_FILE ? ownRequire(path.join(ownDir, 'main-hooks.cjs')) : null;
+mainHooks?.install({
+  repoRoot: process.env.TESTCACHE_REPO_ROOT || projectRoot,
+  runtimeDir: process.env.TESTCACHE_RUNTIME_DIR,
+});
+globalThis[Symbol.for('testcache.mainCollect')] = (vitest) => mainHooks?.collect(vitest);
 
 function realpathSafe(p) {
   try {
@@ -66,428 +68,6 @@ function realpathSafe(p) {
   } catch {
     return path.resolve(p);
   }
-}
-
-function resolveWithMissingAncestor(absPath) {
-  try {
-    return fs.realpathSync(absPath);
-  } catch {
-    const tail = [];
-    let cur = absPath;
-    for (;;) {
-      const parent = path.dirname(cur);
-      if (parent === cur) {
-        return absPath;
-      }
-      tail.unshift(path.basename(cur));
-      cur = parent;
-      try {
-        return path.join(fs.realpathSync(cur), ...tail);
-      } catch {
-        // Keep walking up until an existing ancestor is found.
-      }
-    }
-  }
-}
-
-function toPosix(p) {
-  return p.split(path.sep).join('/');
-}
-
-function stripQueryAndHash(raw) {
-  let s = raw || '';
-  const qIdx = s.indexOf('?');
-  if (qIdx !== -1) s = s.slice(0, qIdx);
-  const hIdx = s.indexOf('#');
-  if (hIdx !== -1) s = s.slice(0, hIdx);
-  return s;
-}
-
-async function parseSourceProgram(cleanId, code) {
-  if (typeof parseSync === 'function') {
-    const ext = path.extname(cleanId).toLowerCase();
-    const opts = JS_TS_EXTS.has(ext) ? undefined : { lang: 'tsx' };
-    const parsed = parseSync(cleanId, code, opts);
-    if (parsed?.program && (!parsed.errors || parsed.errors.length === 0 || parsed.program.body?.length > 0)) {
-      return parsed.program;
-    }
-  }
-  if (typeof parseAstAsync === 'function') {
-    try {
-      return await parseAstAsync(code);
-    } catch {
-      // Vite 7 and older (Vitest 3) parse with Rollup, which reads JavaScript only: strip the
-      // TypeScript and JSX first. Bare imports, vi.mock calls and import.meta.glob survive it.
-      return parseStripped(cleanId, code);
-    }
-  }
-  return null;
-}
-
-async function parseStripped(cleanId, code) {
-  if (typeof transformWithEsbuild !== 'function') {
-    return null;
-  }
-  try {
-    const stripped = await transformWithEsbuild(code, cleanId, { sourcemap: false });
-    return await parseAstAsync(stripped.code);
-  } catch {
-    return null;
-  }
-}
-
-function isImportMetaGlobCallee(callee) {
-  if (!callee || callee.type !== 'MemberExpression' || callee.computed) {
-    return false;
-  }
-  const obj = callee.object;
-  const prop = callee.property;
-  return (
-    obj?.type === 'MetaProperty' &&
-    obj.meta?.name === 'import' &&
-    obj.property?.name === 'meta' &&
-    prop?.type === 'Identifier' &&
-    prop.name === 'glob'
-  );
-}
-
-function walkAst(node, onNode) {
-  if (!node || typeof node !== 'object') return;
-  if (Array.isArray(node)) {
-    for (const item of node) walkAst(item, onNode);
-    return;
-  }
-  if (typeof node.type === 'string') {
-    onNode(node);
-  }
-  for (const key of Object.keys(node)) {
-    if (key === 'loc' || key === 'start' || key === 'end' || key === 'span') continue;
-    const child = node[key];
-    if (child && typeof child === 'object') {
-      walkAst(child, onNode);
-    }
-  }
-}
-
-function extractStringLiteral(node) {
-  if (!node) return null;
-  if (node.type === 'Literal' && typeof node.value === 'string') {
-    return node.value;
-  }
-  if (node.type === 'TemplateLiteral' && node.expressions?.length === 0 && node.quasis?.length === 1) {
-    return node.quasis[0].value.cooked ?? node.quasis[0].value.raw ?? null;
-  }
-  return null;
-}
-
-function extractRawGlobs(argNode) {
-  if (!argNode) return null;
-  if (argNode.type === 'ArrayExpression') {
-    const out = [];
-    for (const el of argNode.elements || []) {
-      if (!el) continue;
-      const s = extractStringLiteral(el);
-      if (s === null) return null;
-      out.push(s);
-    }
-    return out;
-  }
-  const single = extractStringLiteral(argNode);
-  return single === null ? null : [single];
-}
-
-function evalStaticAstNode(node) {
-  if (!node) return INVALID_AST_VAL;
-  if (node.type === 'Literal') return node.value;
-  if (node.type === 'Identifier' && node.name === 'undefined') return undefined;
-  if (node.type === 'TemplateLiteral' && node.expressions?.length === 0 && node.quasis?.length === 1) {
-    return node.quasis[0].value.cooked ?? node.quasis[0].value.raw;
-  }
-  if (node.type === 'UnaryExpression' && node.argument?.type === 'Literal') {
-    if (node.operator === '!') return !node.argument.value;
-    if (node.operator === '-') return -node.argument.value;
-    if (node.operator === '+') return +node.argument.value;
-  }
-  if (node.type === 'ObjectExpression') {
-    const obj = {};
-    for (const prop of node.properties || []) {
-      if (prop.type !== 'Property' || prop.computed || prop.kind !== 'init') {
-        return INVALID_AST_VAL;
-      }
-      const key =
-        prop.key?.type === 'Identifier'
-          ? prop.key.name
-          : prop.key?.type === 'Literal'
-            ? String(prop.key.value)
-            : null;
-      if (key === null) return INVALID_AST_VAL;
-      const val = evalStaticAstNode(prop.value);
-      if (val === INVALID_AST_VAL) return INVALID_AST_VAL;
-      obj[key] = val;
-    }
-    return obj;
-  }
-  return INVALID_AST_VAL;
-}
-
-function collectGlobCalls(program) {
-  const calls = [];
-  walkAst(program, (node) => {
-    if (node.type !== 'CallExpression' || !isImportMetaGlobCallee(node.callee)) {
-      return;
-    }
-    if (!node.arguments || node.arguments.length < 1 || node.arguments.length > 2) {
-      return;
-    }
-    const globs = extractRawGlobs(node.arguments[0]);
-    if (!globs || globs.length === 0) {
-      return;
-    }
-    let options = {};
-    if (node.arguments[1]) {
-      const evaluated = evalStaticAstNode(node.arguments[1]);
-      if (evaluated && typeof evaluated === 'object' && !Array.isArray(evaluated)) {
-        options = evaluated;
-      }
-    }
-    calls.push({ globs, options });
-  });
-  return calls;
-}
-
-function staticBaseDir(absGlob, fallbackBase) {
-  let metaIdx = -1;
-  for (let i = 0; i < absGlob.length; i++) {
-    const ch = absGlob[i];
-    if (ch === '*' || ch === '?' || ch === '[' || ch === '{') {
-      metaIdx = i;
-      break;
-    }
-  }
-  if (metaIdx === -1) {
-    return absGlob.endsWith('/') ? absGlob.slice(0, -1) || '/' : path.posix.dirname(absGlob);
-  }
-  const prefix = absGlob.slice(0, metaIdx);
-  if (!prefix) {
-    return fallbackBase;
-  }
-  if (prefix.endsWith('/')) {
-    return prefix.length > 1 ? prefix.slice(0, -1) : '/';
-  }
-  return path.posix.dirname(prefix);
-}
-
-async function resolveGlobPattern(rawGlob, rootPosix, importerPosix, resolveFn, base) {
-  const isNegated = rawGlob.startsWith('!');
-  const pat = isNegated ? rawGlob.slice(1) : rawGlob;
-  const importerDir = path.posix.dirname(importerPosix);
-  let dir = importerDir;
-  if (typeof base === 'string' && base.length > 0) {
-    dir = base.startsWith('/') ? path.posix.join(rootPosix, base) : path.posix.resolve(importerDir, base);
-  }
-  let resolved;
-  if (pat.startsWith('/')) {
-    resolved = path.posix.join(rootPosix, pat.slice(1));
-  } else if (pat.startsWith('./')) {
-    resolved = path.posix.join(dir, pat.slice(2));
-  } else if (pat.startsWith('../')) {
-    resolved = path.posix.join(dir, pat);
-  } else if (pat.startsWith('**')) {
-    resolved = pat;
-  } else {
-    const isSubImportsPattern = pat.startsWith('#') && pat.includes('*');
-    const customRes = await resolveFn(pat, {
-      custom: { 'vite:import-glob': { isSubImportsPattern } },
-    });
-    const candidate = toPosix(customRes || pat);
-    if (!path.posix.isAbsolute(candidate)) {
-      return null;
-    }
-    resolved = candidate;
-  }
-  const fallbackBase = typeof base === 'string' && base.length > 0 ? dir : rootPosix;
-  return {
-    isNegated,
-    raw: rawGlob,
-    resolved,
-    staticBase: isNegated ? '' : resolveWithMissingAncestor(staticBaseDir(resolved, fallbackBase)),
-  };
-}
-
-function normalizeQueryOption(options) {
-  if (typeof options.query === 'string' && options.query.length > 0) {
-    return options.query.startsWith('?') ? options.query : `?${options.query}`;
-  }
-  if (options.query && typeof options.query === 'object') {
-    const keys = Object.keys(options.query);
-    if (keys.length > 0) {
-      const sp = new URLSearchParams();
-      for (const k of keys.sort()) {
-        sp.set(k, String(options.query[k]));
-      }
-      return `?${sp.toString()}`;
-    }
-  }
-  if (typeof options.as === 'string' && options.as.length > 0) {
-    return options.as.startsWith('?') ? options.as : `?${options.as}`;
-  }
-  return '';
-}
-
-async function buildGlobRecord(call, viteRoot, importer, resolveFn) {
-  const rootPosix = toPosix(viteRoot);
-  const importerPosix = toPosix(importer);
-  const base = typeof call.options.base === 'string' ? call.options.base : undefined;
-  const affirmed = [];
-  const negated = [];
-  for (const g of call.globs) {
-    const resolved = await resolveGlobPattern(g, rootPosix, importerPosix, resolveFn, base);
-    if (!resolved) continue;
-    if (resolved.isNegated) {
-      negated.push(resolved.resolved);
-    } else {
-      affirmed.push({
-        glob: resolved.raw,
-        resolved: resolved.resolved,
-        staticBase: resolved.staticBase,
-      });
-    }
-  }
-  if (affirmed.length === 0) {
-    return null;
-  }
-  const query = normalizeQueryOption(call.options);
-  return {
-    importer,
-    affirmed,
-    negated,
-    exhaustive: Boolean(call.options.exhaustive),
-    hasQuery: query.length > 0,
-    query,
-  };
-}
-
-// `import './x'` (no bindings) is imported for its side effects alone: nothing of x is read, so
-// V8 coverage may show no executed function in it even though the test depends on it.
-function collectBareImports(program) {
-  const specs = [];
-  for (const node of program.body || []) {
-    if (
-      node.type === 'ImportDeclaration' &&
-      node.importKind !== 'type' &&
-      (node.specifiers || []).length === 0 &&
-      typeof node.source?.value === 'string'
-    ) {
-      specs.push(node.source.value);
-    }
-  }
-  return specs;
-}
-
-// vi.mock(path) / vi.doMock(path) without a factory: Vitest uses a __mocks__ file if one
-// exists and automocks otherwise, so that file's existence is an input.
-function collectFactorylessMocks(program) {
-  const specs = [];
-  walkAst(program, (node) => {
-    const callee = node.type === 'CallExpression' ? node.callee : null;
-    if (
-      callee?.type !== 'MemberExpression' ||
-      callee.computed ||
-      callee.object?.type !== 'Identifier' ||
-      !MOCK_OBJECTS.has(callee.object.name) ||
-      !MOCK_METHODS.has(callee.property?.name)
-    ) {
-      return;
-    }
-    const [target, factory] = node.arguments || [];
-    if (factory?.type === 'ArrowFunctionExpression' || factory?.type === 'FunctionExpression') {
-      return;
-    }
-    const spec =
-      extractStringLiteral(target) ??
-      (target?.type === 'ImportExpression' ? extractStringLiteral(target.source) : null);
-    if (spec) specs.push(spec);
-  });
-  return specs;
-}
-
-function isProjectFile(id) {
-  return Boolean(id) && path.isAbsolute(id) && !id.includes('/node_modules/') && !id.includes('\\node_modules\\');
-}
-
-// Mirrors Vitest's findMockRedirect: a local module is redirected to <dir>/__mocks__/<file>;
-// a package or builtin to a match inside <root>/__mocks__/<dir of spec>.
-function mockCandidatePath(spec, resolvedId, viteRoot) {
-  if (isProjectFile(resolvedId) && fs.existsSync(resolvedId)) {
-    return path.join(path.dirname(resolvedId), MOCKS_DIR, path.basename(resolvedId));
-  }
-  return path.join(viteRoot, MOCKS_DIR, path.dirname(spec));
-}
-
-async function buildModuleFacts(program, viteRoot, resolveId) {
-  const bareImports = [];
-  for (const spec of collectBareImports(program)) {
-    const resolved = stripQueryAndHash(await resolveId(spec));
-    if (isProjectFile(resolved)) bareImports.push(realpathSafe(resolved));
-  }
-  const mockCandidates = [];
-  for (const spec of collectFactorylessMocks(program)) {
-    const resolved = stripQueryAndHash(await resolveId(spec));
-    mockCandidates.push(resolveWithMissingAncestor(mockCandidatePath(spec, resolved, viteRoot)));
-  }
-  return bareImports.length > 0 || mockCandidates.length > 0 ? { bareImports, mockCandidates } : null;
-}
-
-function createImportGlobPlugin(defaultRoot) {
-  const globMap = globalThis[GLOB_KEY] instanceof Map ? globalThis[GLOB_KEY] : new Map();
-  globalThis[GLOB_KEY] = globMap;
-  const factsMap = globalThis[FACTS_KEY] instanceof Map ? globalThis[FACTS_KEY] : new Map();
-  globalThis[FACTS_KEY] = factsMap;
-  let viteRoot = realpathSafe(defaultRoot);
-
-  return {
-    name: 'testcache:import-glob',
-    enforce: 'pre',
-    configResolved(resolved) {
-      if (resolved?.root) {
-        viteRoot = realpathSafe(resolved.root);
-      }
-    },
-    transform: {
-      filter: { code: TRACKED_SYNTAX },
-      async handler(code, id) {
-        if (!code || !TRACKED_SYNTAX.test(code)) {
-          return null;
-        }
-        const cleanId = stripQueryAndHash(id);
-        if (!cleanId || cleanId.startsWith('\0') || cleanId.startsWith('virtual:') || !path.isAbsolute(cleanId)) {
-          return null;
-        }
-        if (cleanId.includes('/node_modules/') || cleanId.includes('\\node_modules\\')) {
-          return null;
-        }
-        const importer = realpathSafe(cleanId);
-        const program = await parseSourceProgram(cleanId, code);
-        if (!program) {
-          return null;
-        }
-        const resolveFn = (im, opt) => this.resolve(im, id, opt).then((r) => r?.id || im);
-        const facts = await buildModuleFacts(program, viteRoot, resolveFn);
-        if (facts) {
-          factsMap.set(importer, facts);
-        }
-        const records = [];
-        for (const call of collectGlobCalls(program)) {
-          const rec = await buildGlobRecord(call, viteRoot, importer, resolveFn);
-          if (rec) records.push(rec);
-        }
-        if (records.length > 0) {
-          globMap.set(importer, records);
-        }
-        return null;
-      },
-    },
-  };
 }
 
 // Serves the JSON files of trackJson through worker-hooks.cjs, which notes the keys a test
@@ -760,6 +340,7 @@ try {
 } finally {
   restoreViteImport();
 }
+mainHooks?.watchEnv(recordEnvKey);
 // Read by tc-reporter.mjs when the run ends: what the config load consumed in this (main)
 // process, plus the loadEnv keys read after it (inside plugin hooks).
 // Vite 7 (Vitest 3) lists them relative to the current directory, Vite 8 as absolute paths.
@@ -809,6 +390,24 @@ if (setupFile) {
   baseTest.setupFiles = [setupFile, ...existingSetup];
 }
 
+// tc names the exact files of a run. A path handed to Vitest as a filter would also select
+// every file whose path contains it, so the glob result is narrowed instead, on the class
+// every project of the run shares.
+function restrictToGivenFiles(project) {
+  const list = process.env.TESTCACHE_ONLY_FILES;
+  const proto = project && Object.getPrototypeOf(project);
+  const key = Symbol.for('testcache.onlyFiles');
+  if (!list || typeof proto?.globTestFiles !== 'function' || proto[key]) return;
+  proto[key] = true;
+  const only = new Set(JSON.parse(fs.readFileSync(list, 'utf8')));
+  const glob = proto.globTestFiles;
+  const keep = (files) => files.filter((file) => only.has(realpathSafe(file)));
+  proto.globTestFiles = async function (...args) {
+    const found = await glob.apply(this, args);
+    return { testFiles: keep(found.testFiles), typecheckTestFiles: keep(found.typecheckTestFiles) };
+  };
+}
+
 // Each Vitest project resolves its own config. tc-reporter.mjs reads this list when the run
 // ends and keys one cache entry per (project, test file). The plugin is registered here, on
 // the root config: Vitest runs a root plugin's configureVitest once for every project,
@@ -816,7 +415,11 @@ if (setupFile) {
 function recordResolvedProjects() {
   return {
     name: 'testcache:projects',
+    configResolved(resolved) {
+      mainHooks?.wrapPlugins(resolved?.plugins);
+    },
     configureVitest({ project, vitest }) {
+      restrictToGivenFiles(project);
       const list = globalThis[Symbol.for('testcache.resolvedProjects')] || [];
       const config = project?.config || {};
       const viteConfig = project?.vite?.config || {};
@@ -864,30 +467,74 @@ function recordResolvedProjects() {
   };
 }
 
+// Vitest before 3.1 has no configureVitest hook. tc-reporter.mjs calls this when the run starts,
+// before the test files are collected, for what cannot wait: running only the files tc named,
+// and leaving custom pools alone.
+globalThis[Symbol.for('testcache.configureProjects')] = (vitest) => {
+  if (globalThis[Symbol.for('testcache.resolvedProjects')]) return;
+  for (const project of vitest?.projects || []) {
+    restrictToGivenFiles(project);
+    configurePool({ project, vitest });
+  }
+};
+
 // The pools that run a test file in Node, or that tc refuses by name. Any other pool is a
 // custom one: its workers may be another runtime (an edge or worker runtime, a sandbox) where
 // Node's hooks do not exist.
 const KNOWN_POOLS = new Set(['forks', 'threads', 'vmForks', 'vmThreads', 'browser', 'typescript']);
 
-// tc's setup file is taken out of every project that ends up on a custom pool, so its tests
-// run exactly as they do without tc. They are never cached (tc-reporter.mjs says why). A
-// plugin may choose the pool in its own configureVitest, as some runtime plugins do,
-// so this one has to run after all the others.
+// tc's setup file is taken out of every project that ends up on a custom pool, and out of
+// every project of a run that measures coverage, so its tests run exactly as they do without
+// tc (tc's own V8 session would change what the coverage provider sees). They are never cached
+// (tc-reporter.mjs says why). A plugin may choose the pool in its own configureVitest, as some
+// runtime plugins do, so this one has to run after all the others.
 function releaseCustomPools() {
-  return {
-    name: 'testcache:custom-pools',
-    enforce: 'post',
-    configureVitest({ project }) {
-      const config = project?.config;
-      const setupFile = process.env.TESTCACHE_SETUP_FILE;
-      if (!setupFile || typeof config?.pool !== 'string' || KNOWN_POOLS.has(config.pool)) {
-        return;
-      }
-      if (Array.isArray(config.setupFiles)) {
-        config.setupFiles = config.setupFiles.filter((file) => file !== setupFile);
-      }
-    },
-  };
+  return { name: 'testcache:custom-pools', enforce: 'post', configureVitest: configurePool };
+}
+
+function configurePool({ project, vitest }) {
+  const config = project?.config;
+  const setupFile = process.env.TESTCACHE_SETUP_FILE;
+  if (!setupFile || !config) return;
+  const custom = typeof config.pool === 'string' && !KNOWN_POOLS.has(config.pool);
+  if (custom || vitest?.config?.coverage?.enabled) {
+    if (Array.isArray(config.setupFiles)) {
+      config.setupFiles = config.setupFiles.filter((file) => file !== setupFile);
+    }
+    return;
+  }
+  if (runsCodeBeforeSetup(config)) preloadWorkers(config);
+}
+
+const isFileName = (name) => typeof name === 'string' && /[\\/]/.test(name);
+
+// runsCodeBeforeSetup reports whether code of the project runs in a worker before tc's setup
+// file, or beside it. Only then are the hooks preloaded: installing them before Vitest itself
+// starts costs tens of milliseconds for every test file.
+function runsCodeBeforeSetup(config) {
+  return (
+    config.sequence?.setupFiles === 'parallel' ||
+    isFileName(config.environment) ||
+    isFileName(config.runner) ||
+    isFileName(config.snapshotEnvironment) ||
+    (config.environmentMatchGlobs || []).some(([, name]) => isFileName(name))
+  );
+}
+
+// preloadWorkers adds tc's preload to the arguments of the project's workers, after the
+// project's own. Vitest 3 keeps them per pool.
+function preloadWorkers(config) {
+  const preload = ['--require', path.join(ownDir, 'tc-preload.cjs')];
+  const add = (own) => (own?.includes(preload[1]) ? own : [...(own || []), ...preload]);
+  if (Number.parseInt(process.env.TESTCACHE_VITEST_VERSION || '', 10) >= 4) {
+    config.execArgv = add(config.execArgv);
+    return;
+  }
+  const poolOptions = { ...config.poolOptions };
+  for (const pool of ['forks', 'threads']) {
+    poolOptions[pool] = { ...poolOptions[pool], execArgv: add(poolOptions[pool]?.execArgv) };
+  }
+  config.poolOptions = poolOptions;
 }
 
 // A root plugin does not reach an inline project unless the project says `extends: true`, and
@@ -903,8 +550,9 @@ function instrumentProject(entry) {
   }
   const inheritsRoot = entry.extends === true;
   const own = Array.isArray(entry.plugins) ? entry.plugins : entry.plugins ? [entry.plugins] : [];
-  const added = inheritsRoot ? [] : [createImportGlobPlugin(projectRoot), recordResolvedProjects()];
-  const last = inheritsRoot ? [] : [createTrackJsonPlugin(), releaseCustomPools()];
+  const analysis = createAnalysisPlugins(projectRoot, viteMod);
+  const added = inheritsRoot ? [] : [analysis.early, recordResolvedProjects()];
+  const last = inheritsRoot ? [] : [analysis.late, createTrackJsonPlugin(), releaseCustomPools()];
   return { ...entry, plugins: [...added, ...own, ...last] };
 }
 
@@ -926,8 +574,10 @@ if (process.env.TESTCACHE_PASS_REPORTER_CLI !== '1') {
   }
 }
 
+const analysis = createAnalysisPlugins(projectRoot, viteMod);
+
 export default defineConfig({
   ...base,
-  plugins: [createImportGlobPlugin(projectRoot), recordResolvedProjects(), ...existingPlugins, createTrackJsonPlugin(), releaseCustomPools()],
+  plugins: [analysis.early, recordResolvedProjects(), ...existingPlugins, analysis.late, createTrackJsonPlugin(), releaseCustomPools()],
   test: baseTest,
 });

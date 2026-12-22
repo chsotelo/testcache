@@ -17,8 +17,9 @@ import (
 
 const (
 	// NormalizeVersion versions the normalization algorithm: comments, whitespace and, since
-	// v2, type-only statements; since v3, documentation comments and comment-only JSX children.
-	NormalizeVersion = "v3"
+	// v2, type-only statements; since v3, documentation comments and comment-only JSX children;
+	// v4 keeps more wherever the reading of a file is not certain.
+	NormalizeVersion = "v4"
 	normCachePrefix  = "norm-" + NormalizeVersion
 	normHashPrefix   = normCachePrefix + ":"
 	rawHashPrefix    = "sha256:"
@@ -31,8 +32,8 @@ type HasherOptions struct {
 	VerboseLog    func(string, ...any)
 }
 
-// Hasher computes content hashes for files using git blob hashes when clean and
-// a size/mtime-cached SHA-256 fallback for dirty or untracked files.
+// Hasher computes content hashes for files with a SHA-256 cached by file identity, and
+// remembered by git blob id for clean tracked files.
 type Hasher struct {
 	repoRoot   string
 	git        *GitState
@@ -75,23 +76,25 @@ type pathHashTag string
 
 const hashMissing pathHashTag = "missing"
 
-// HashFile returns a tagged raw content hash ("git:<sha1>", "sha256:<hex>", or "dir:<hex>")
+// HashFile returns a tagged raw content hash ("sha256:<hex>" or "dir:<hex>")
 // for absPath. If the path does not exist, it returns ("missing", nil).
 func (h *Hasher) HashFile(absPath string) (string, error) {
-	if tag, done, err := resolveNonRegularHash(absPath); done || err != nil {
+	info, tag, done, err := resolveNonRegularHash(absPath)
+	if done || err != nil {
 		return tag, err
 	}
-	return h.hashRawFile(absPath)
+	return h.hashRawFile(absPath, info)
 }
 
 // HashDependency returns a comment/whitespace-normalized hash for JS/TS/JSX/CSS files when
 // normalization is enabled, falling back to raw hash on unsupported extensions or lex errors.
 func (h *Hasher) HashDependency(absPath string) (string, error) {
-	if tag, done, err := resolveNonRegularHash(absPath); done || err != nil {
+	info, tag, done, err := resolveNonRegularHash(absPath)
+	if done || err != nil {
 		return tag, err
 	}
 	if !h.normalize || !IsNormalizableExt(absPath) {
-		return h.hashRawFile(absPath)
+		return h.hashRawFile(absPath, info)
 	}
 	return h.hashNormalizedFile(absPath)
 }
@@ -104,32 +107,36 @@ func isAbsent(err error) bool {
 	return errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)
 }
 
-func resolveNonRegularHash(absPath string) (string, bool, error) {
+// resolveNonRegularHash hashes what is not a regular file. For one that is, it returns the
+// file's stat so the caller does not ask again.
+func resolveNonRegularHash(absPath string) (os.FileInfo, string, bool, error) {
 	info, err := os.Lstat(absPath)
 	if err != nil {
 		if isAbsent(err) {
-			return string(hashMissing), true, nil
+			return nil, string(hashMissing), true, nil
 		}
-		return "", false, fmt.Errorf("lstat %s: %w", absPath, err)
+		return nil, "", false, fmt.Errorf("lstat %s: %w", absPath, err)
 	}
 	if info.IsDir() {
 		tag, err := hashDirectory(absPath)
-		return tag, true, err
+		return nil, tag, true, err
 	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		targetInfo, statErr := os.Stat(absPath)
-		if statErr != nil {
-			if isAbsent(statErr) {
-				return string(hashMissing), true, nil
-			}
-			return "", false, fmt.Errorf("stat %s: %w", absPath, statErr)
-		}
-		if targetInfo.IsDir() {
-			tag, err := hashDirectory(absPath)
-			return tag, true, err
-		}
+	if info.Mode()&os.ModeSymlink == 0 {
+		return info, "", false, nil
 	}
-	return "", false, nil
+	target, err := os.Stat(absPath)
+	if err != nil {
+		if isAbsent(err) {
+			return nil, string(hashMissing), true, nil
+		}
+		return nil, "", false, fmt.Errorf("stat %s: %w", absPath, err)
+	}
+	if target.IsDir() {
+		tag, err := hashDirectory(absPath)
+		return nil, tag, true, err
+	}
+	// A link's blob is its target's name, never its content: no stat, no blob table.
+	return nil, "", false, nil
 }
 
 // hashRawFile returns the SHA-256 of a file's bytes, always: one content, one hash. A file
@@ -137,9 +144,9 @@ func resolveNonRegularHash(absPath string) (string, bool, error) {
 // so committing a config or data file, or having it clean in one checkout and edited to the
 // same bytes in another, changed every key that depended on it.
 // The git index still saves the work: for an unmodified tracked file the digest is looked up
-// by blob id in a table kept next to the stat cache, so the file is read once per content
-// and never stat-ed again while it stays clean.
-func (h *Hasher) hashRawFile(absPath string) (string, error) {
+// by blob id in a table kept next to the stat cache, so the file is read once per content.
+// info is nil for a symbolic link, which never uses the table.
+func (h *Hasher) hashRawFile(absPath string, info os.FileInfo) (string, error) {
 	if h.files == nil {
 		data, err := os.ReadFile(absPath)
 		if err != nil {
@@ -151,33 +158,14 @@ func (h *Hasher) hashRawFile(absPath string) (string, error) {
 		sum := sha256.Sum256(data)
 		return rawHashPrefix + hex.EncodeToString(sum[:]), nil
 	}
-	blob, clean := h.cleanGitBlob(absPath)
-	if clean {
-		if digest, ok := h.files.LookupBlobDigest(blob); ok {
-			return rawHashPrefix + digest, nil
-		}
-	}
-	digest, err := h.files.HashFile(absPath)
+	digest, err := h.cachedDigest(absPath, info)
 	if err != nil {
 		if isAbsent(err) {
 			return string(hashMissing), nil
 		}
 		return "", err
 	}
-	if clean {
-		h.rememberBlobDigest(absPath, blob, digest)
-	}
 	return rawHashPrefix + digest, nil
-}
-
-// rememberBlobDigest records that the blob has this digest, unless the file may have been
-// written after git reported it unmodified: a wrong pair would outlive this run.
-func (h *Hasher) rememberBlobDigest(absPath, blob, digest string) {
-	info, err := os.Stat(absPath)
-	if err != nil || !h.git.SnapshotCovers(info.ModTime()) {
-		return
-	}
-	h.files.StoreBlobDigest(blob, digest)
 }
 
 func (h *Hasher) hashNormalizedFile(absPath string) (string, error) {
@@ -249,9 +237,14 @@ func hashDirectory(absPath string) (string, error) {
 		}
 		return "", fmt.Errorf("read dir %s: %w", absPath, err)
 	}
-	names := make([]string, len(entries))
-	for i, e := range entries {
-		names[i] = e.Name()
+	// Each entry with its type: a file that became a directory of the same name changes what
+	// a listing with types says. .git is a directory in one checkout and a file in a worktree.
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		if e.Name() == string(dirGit) {
+			continue
+		}
+		names = append(names, e.Name()+string(fieldSep)+entryType(e.Type()))
 	}
 	sort.Strings(names)
 	h := sha256.New()

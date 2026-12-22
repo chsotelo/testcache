@@ -3,15 +3,11 @@ package vitest
 import (
 	"context"
 	"fmt"
-	"io/fs"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 
 	"github.com/chsotelo/testcache/internal/config"
-	"github.com/chsotelo/testcache/internal/lock"
-	"github.com/chsotelo/testcache/internal/runlog"
 )
 
 // DiscoverRequest configures test file discovery for Vitest runs and explain queries.
@@ -42,137 +38,53 @@ type DiscoveryResult struct {
 // DiscoverTargets resolves test files using Vitest's effective config (cached on disk)
 // and applies positional filters and testcache.json exclude globs.
 func DiscoverTargets(ctx context.Context, req DiscoverRequest) (DiscoveryResult, error) {
-	projRoot := req.Env.proj.ProjectRoot
-	latest := req.Env.loadLatestDiscovery()
-	includeAllJS := latest != nil && latest.CustomInclude
-
-	candidates, err := discoverCandidateFiles(projRoot, includeAllJS)
+	disc, err := resolveTestList(ctx, req)
 	if err != nil {
 		return DiscoveryResult{}, err
 	}
-
-	discKey := computeDiscoveryKey(req.Env, req.Parsed, candidates)
-	req.Env.discovery = &discoveryMemo{key: discKey, candidates: candidates}
-	disc, err := resolveVitestFileList(ctx, req, discKey, candidates)
+	res, err := partitionDiscoveredFiles(ctx, req, disc)
 	if err != nil {
 		return DiscoveryResult{}, err
 	}
-
-	res := partitionDiscoveredFiles(req, disc)
 	if req.Parsed.Shard.active() {
-		res = applyShard(res, projRoot, req.Parsed.Shard, req.Env.proj.VitestVersion, req.Env.projects)
+		res = applyShard(res, req, disc.scope)
 	}
 	return res, nil
 }
 
-type discoveredSet struct {
-	items      []listedFile
-	candidates []string
-	fromCache  bool
-	source     string
-}
-
-func resolveVitestFileList(ctx context.Context, req DiscoverRequest, discKey string, candidates []string) (discoveredSet, error) {
-	if rec := req.Env.loadDiscovery(discKey); rec != nil && allFilesExist(rec.Files) {
-		if req.AllowNode {
-			req.Env.store.TouchDiscovery(discKey)
-		}
-		return discoveredSet{items: discoveryPairs(rec), candidates: candidates, fromCache: true, source: "cache"}, nil
-	}
-	if !req.AllowNode {
-		return discoveredSet{items: fallbackExplainFiles(req.Env, candidates), candidates: candidates, source: "fallback"}, nil
-	}
-
-	guard, err := lock.Acquire(filepath.Join(req.Env.store.LocksDir(), "discover-"+discKey+".lock"), nil)
-	if err != nil {
-		return discoveredSet{}, fmt.Errorf("acquire discovery lock: %w", err)
-	}
-	defer req.Env.releaseGuard(guard)
-
-	if rec := req.Env.loadDiscovery(discKey); rec != nil && allFilesExist(rec.Files) {
-		return discoveredSet{items: discoveryPairs(rec), candidates: candidates, fromCache: true, source: "cache"}, nil
-	}
-
-	files, err := queryVitestFiles(ctx, req.Env, req.Parsed)
-	if err != nil {
-		return discoveredSet{}, err
-	}
-	if err := req.Env.saveDiscovery(discKey, files); err != nil {
-		// The next run lists the files again.
-		req.Env.log.With(runlog.ComponentDiscover).Warn(runlog.EventCacheWriteFailed,
-			"could not save the test file list", runlog.AttrError, err)
-	}
-	return discoveredSet{items: files, candidates: candidates, source: "vitest list"}, nil
-}
-
-func fallbackExplainFiles(env *runEnv, candidates []string) []listedFile {
-	latest := env.loadLatestDiscovery()
-	if latest == nil {
-		return filesOnly(candidates)
-	}
-	seen := make(map[string]struct{}, len(latest.Files))
-	var out []listedFile
-	for _, it := range discoveryPairs(latest) {
-		if fileExists(it.File) {
-			seen[it.File] = struct{}{}
-			out = append(out, it)
-		}
-	}
-	// Include newly added candidate files not present in the stale discovery snapshot.
-	for _, c := range candidates {
-		if _, ok := seen[c]; !ok {
-			if meta, _ := env.store.LoadTestMeta(relSlashPath(env.proj.RepoRoot, c)); meta == nil {
-				out = append(out, listedFile{File: c})
-			}
-		}
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].File < out[j].File })
-	return out
-}
-
-func filesOnly(paths []string) []listedFile {
-	out := make([]listedFile, len(paths))
-	for i, p := range paths {
-		out[i] = listedFile{File: p}
-	}
-	return out
-}
-
-func partitionDiscoveredFiles(req DiscoverRequest, disc discoveredSet) DiscoveryResult {
+func partitionDiscoveredFiles(ctx context.Context, req DiscoverRequest, disc discoveredSet) (DiscoveryResult, error) {
 	res := DiscoveryResult{FromCache: disc.fromCache, Source: disc.source}
 	vitestSet := makeSet(filePaths(disc.items))
 	var nonVitest []string
-	for _, c := range disc.candidates {
+	for _, c := range disc.walked.candidates {
 		if _, ok := vitestSet[c]; !ok {
 			nonVitest = append(nonVitest, c)
 		}
 	}
 
-	var selected []listedFile
+	selected := disc.items
 	if len(req.Parsed.Positionals) == 0 {
-		selected = disc.items
 		res.ExcludedByVitest = nonVitest
-	} else if direct, ok := tryDirectFiles(req.WorkDir, req.Parsed.Positionals); ok {
-		directSet := makeSet(direct)
-		for _, it := range disc.items {
-			if _, ok := directSet[it.File]; ok {
-				selected = append(selected, it)
-			}
-		}
-		for _, f := range direct {
-			if _, ok := vitestSet[f]; !ok {
-				res.ExcludedByVitest = append(res.ExcludedByVitest, f)
-			}
-		}
 	} else {
-		selected = filterPairsByPositionals(req.Env.proj.ProjectRoot, req.WorkDir, disc.items, req.Parsed.Positionals)
-		res.ExcludedByVitest = filterByPositionals(req.Env.proj.ProjectRoot, req.WorkDir, nonVitest, req.Parsed.Positionals)
+		var err error
+		if selected, err = filterTargets(ctx, req, disc); err != nil {
+			return DiscoveryResult{}, err
+		}
+		for _, c := range nonVitest {
+			if matchesFilters(req.Env.proj.ProjectRoot, req.Env.proj.RunDir, c, req.Parsed.Positionals) {
+				res.ExcludedByVitest = append(res.ExcludedByVitest, c)
+			}
+		}
 		if len(selected) == 0 && len(res.ExcludedByVitest) == 0 {
 			res.MissingTargets = findMissingFileArgs(req.WorkDir, req.Parsed.Positionals)
 		}
 	}
 
+	filters := cliProjectFilters(req.Parsed)
 	for _, it := range selected {
+		if !projectSelected(filters, it.ProjectName) {
+			continue
+		}
 		target := discoveredTarget(it)
 		rel := relSlashPath(req.Env.proj.ProjectRoot, it.File)
 		if config.IsExcluded(req.Env.cfg.Exclude, rel) {
@@ -181,7 +93,7 @@ func partitionDiscoveredFiles(req DiscoverRequest, disc discoveredSet) Discovery
 			res.Cacheable = append(res.Cacheable, target)
 		}
 	}
-	return res
+	return res, nil
 }
 
 func filePaths(items []listedFile) []string {
@@ -190,30 +102,6 @@ func filePaths(items []listedFile) []string {
 		out[i] = it.File
 	}
 	return out
-}
-
-func tryDirectFiles(workDir string, positionals []string) ([]string, bool) {
-	if len(positionals) == 0 {
-		return nil, false
-	}
-	seen := make(map[string]struct{}, len(positionals))
-	out := make([]string, 0, len(positionals))
-	for _, pos := range positionals {
-		p := pos
-		if !filepath.IsAbs(p) {
-			p = filepath.Join(workDir, p)
-		}
-		info, err := os.Stat(p)
-		if err != nil || info.IsDir() {
-			return nil, false
-		}
-		rp := resolveRealPath(p)
-		if _, dup := seen[rp]; !dup {
-			seen[rp] = struct{}{}
-			out = append(out, rp)
-		}
-	}
-	return out, true
 }
 
 func findMissingFileArgs(workDir string, positionals []string) []string {
@@ -230,77 +118,6 @@ func findMissingFileArgs(workDir string, positionals []string) []string {
 	return missing
 }
 
-func discoverCandidateFiles(projRoot string, includeAllJS bool) ([]string, error) {
-	skipDirs := map[string]bool{
-		string(dirNodeModules): true,
-		".git":                 true,
-		string(dirDist):        true,
-		"build":                true,
-		".next":                true,
-		"coverage":             true,
-		".turbo":               true,
-		".cache":               true,
-	}
-	var out []string
-	err := filepath.WalkDir(projRoot, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if d.IsDir() {
-			if skipDirs[d.Name()] {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if (includeAllJS && hasJSExt(p)) || isVitestFile(projRoot, p) {
-			out = append(out, resolveRealPath(p))
-		}
-		return nil
-	})
-	if err != nil {
-		return nil, fmt.Errorf("discover test files in %s: %w", projRoot, err)
-	}
-	sort.Strings(out)
-	return out, nil
-}
-
-func filterPairsByPositionals(projRoot, workDir string, items []listedFile, positionals []string) []listedFile {
-	matched := makeSet(filterByPositionals(projRoot, workDir, filePaths(items), positionals))
-	var out []listedFile
-	for _, it := range items {
-		if _, ok := matched[it.File]; ok {
-			out = append(out, it)
-		}
-	}
-	return out
-}
-
-func filterByPositionals(projRoot, workDir string, allTests, positionals []string) []string {
-	if len(positionals) == 0 {
-		return allTests
-	}
-	var matched []string
-	for _, tf := range allTests {
-		rel := relSlashPath(projRoot, tf)
-		for _, pos := range positionals {
-			if strings.Contains(strings.ToLower(rel), strings.ToLower(filepath.ToSlash(pos))) {
-				matched = append(matched, tf)
-				break
-			}
-			absPos := pos
-			if !filepath.IsAbs(absPos) {
-				absPos = filepath.Join(workDir, pos)
-			}
-			rp := resolveRealPath(absPos)
-			if tf == rp || strings.HasPrefix(tf, rp+string(filepath.Separator)) {
-				matched = append(matched, tf)
-				break
-			}
-		}
-	}
-	return matched
-}
-
 func isVitestFile(projRoot, absPath string) bool {
 	rel := relSlashPath(projRoot, absPath)
 	base, ok := trimJSExt(rel)
@@ -311,20 +128,6 @@ func isVitestFile(projRoot, absPath string) bool {
 		return true
 	}
 	return strings.Contains("/"+rel, "/__tests__/")
-}
-
-func hasCustomTestInclude(projRoot string, files []string) bool {
-	for _, f := range files {
-		if !isVitestFile(projRoot, f) {
-			return true
-		}
-	}
-	return false
-}
-
-func hasJSExt(p string) bool {
-	_, ok := trimJSExt(p)
-	return ok
 }
 
 func trimJSExt(p string) (string, bool) {

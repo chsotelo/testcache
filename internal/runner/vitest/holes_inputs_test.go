@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // A dependency rewritten while its test runs must not be cached under the new content.
@@ -217,9 +218,14 @@ func TestVitestInstallMarkerInvalidates(t *testing.T) {
 }
 
 // A dependency saved moments before the run cannot be told apart from one saved during it by
-// its mtime, so that pass is not stored; once the file has aged the next pass is.
+// its timestamp, so that pass is not stored; once the file has rested the next pass is.
 func TestVitestFreshInputIsNotCached(t *testing.T) {
+	saved := freshInputMargin
+	freshInputMargin = time.Second
+	t.Cleanup(func() { freshInputMargin = saved })
 	projDir := setupFullFixtureCopy(t)
+	// The fixture was just copied: let it rest, so the edit below is the only fresh input.
+	time.Sleep(freshInputMargin + 100*time.Millisecond)
 	usedByA := filepath.Join(projDir, "src", "usedByA.ts")
 	data, err := os.ReadFile(usedByA)
 	if err != nil {
@@ -231,6 +237,6 @@ func TestVitestFreshInputIsNotCached(t *testing.T) {
 	assertRunOutcome(t, projDir, targetATest, runExpectation{summarySubstr: summaryOneRun})
 	assertExplainContains(t, projDir, targetATest, "src/usedByA.ts")
 
-	ageFixturePath(t, usedByA)
+	time.Sleep(freshInputMargin + 100*time.Millisecond)
 	assertRunsThenHits(t, projDir, targetATest)
 }

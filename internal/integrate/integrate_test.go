@@ -116,7 +116,7 @@ const (
 
 // newTestRewriter knows Vitest in the session directory and in one package below it.
 func newTestRewriter() HookRewriter {
-	return HookRewriter{HasVitest: func(dir string) bool { return dir == hookCwd || dir == hookVitestDir }}
+	return HookRewriter{HasVitest: func(dir string) bool { return dir == hookCwd || dir == hookVitestDir }, TC: "tc"}
 }
 
 func TestRewriteCommandRewrites(t *testing.T) {

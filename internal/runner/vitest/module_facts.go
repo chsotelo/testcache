@@ -2,15 +2,24 @@ package vitest
 
 import (
 	"encoding/json"
+	"slices"
 	"sync"
 )
 
-// moduleFacts lists inputs V8 coverage cannot show: modules imported only for their side
-// effects, and the __mocks__ paths whose presence decides how a factory-less vi.mock resolves.
-// wrapper.config.mjs extracts them from each module's source in the Vite main process.
+// moduleFacts lists inputs V8 coverage cannot show. wrapper.config.mjs extracts the first ones
+// from each module's source in the Vite main process: modules imported only for their side
+// effects, the __mocks__ paths whose presence decides how a factory-less vi.mock resolves and
+// the targets of `export * from`. main-hooks.cjs adds what loading and transforming the module
+// read.
 type moduleFacts struct {
 	BareImports    []string `json:"bareImports"`
 	MockCandidates []string `json:"mockCandidates"`
+	StarTargets    []string `json:"starTargets"`
+	// ExternalStar is set for a module that re-exports everything of an installed package.
+	ExternalStar bool     `json:"externalStar"`
+	Reads        []string `json:"reads"`
+	Lists        []string `json:"lists"`
+	Uncacheable  string   `json:"uncacheable"`
 }
 
 type moduleFactsIndex struct {
@@ -29,22 +38,69 @@ func indexModuleFacts(rawJSON json.RawMessage) *moduleFactsIndex {
 	return &moduleFactsIndex{byModule: raw}
 }
 
-// collectDeps returns the bare-import targets and __mocks__ candidates declared by the modules
-// a test loaded. Bare-import targets are loaded modules themselves, so chains are covered.
-func (idx *moduleFactsIndex) collectDeps(loadedModules []string) []string {
+// loadedFacts is what the modules a test loaded imply together.
+type loadedFacts struct {
+	// modules are bare-import targets and __mocks__ candidates.
+	modules []string
+	// sideEffects are the bare-import targets alone: their globs count like an executed
+	// module's.
+	sideEffects []string
+	reads       []string
+	lists       []string
+	uncacheable string
+}
+
+// collect returns what the modules a test loaded declare. Bare-import targets are loaded
+// modules themselves, so chains are covered.
+func (idx *moduleFactsIndex) collect(loadedModules []string) loadedFacts {
+	var out loadedFacts
 	if idx == nil {
-		return nil
+		return out
 	}
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
-	var out []string
 	for _, mod := range loadedModules {
 		facts, ok := idx.byModule[mod]
 		if !ok {
 			continue
 		}
-		out = append(out, facts.BareImports...)
-		out = append(out, facts.MockCandidates...)
+		out.sideEffects = append(out.sideEffects, facts.BareImports...)
+		out.modules = append(append(out.modules, facts.BareImports...), facts.MockCandidates...)
+		out.reads = append(out.reads, facts.Reads...)
+		out.lists = append(out.lists, facts.Lists...)
+		if out.uncacheable == "" {
+			out.uncacheable = facts.Uncacheable
+		}
+	}
+	return out
+}
+
+// starBarrels returns the loaded modules that stand for another one a test depends on: they
+// re-export everything of it, directly or through other such barrels. Vitest defines those
+// bindings itself, so no function of the barrel runs when one is read.
+func (idx *moduleFactsIndex) starBarrels(loaded, executed []string) []string {
+	if idx == nil {
+		return nil
+	}
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+	counted := make(map[string]bool, len(executed))
+	for _, m := range executed {
+		counted[m] = true
+	}
+	var out []string
+	for grown := true; grown; {
+		grown = false
+		for _, m := range loaded {
+			facts := idx.byModule[m]
+			if counted[m] {
+				continue
+			}
+			if facts.ExternalStar || slices.ContainsFunc(facts.StarTargets, func(t string) bool { return counted[t] }) {
+				counted[m], grown = true, true
+				out = append(out, m)
+			}
+		}
 	}
 	return out
 }

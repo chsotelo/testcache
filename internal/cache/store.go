@@ -8,13 +8,14 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/chsotelo/testcache/internal/lock"
 	"github.com/chsotelo/testcache/internal/runlog"
 )
 
-const FormatVersion = "tc/v13"
+const FormatVersion = "tc/v14"
 
 type storeSubdir string
 
@@ -99,17 +100,22 @@ type Store struct {
 	// Log reports failures the store works around, such as a bookkeeping file it could not
 	// write. Nil discards them.
 	Log *runlog.Logger
+	// envKey is loaded by the first HashEnvValue.
+	envKeyOnce sync.Once
+	envKey     []byte
 }
 
 // NewStore returns a Store rooted under baseDir for the given resolved repoRoot.
 func NewStore(baseDir, repoRoot string) *Store {
 	id := ComputeRepoID(ResolveRepoIdentity(repoRoot))
-	return &Store{
+	s := &Store{
 		BaseDir:    baseDir,
 		RepoID:     id,
 		RepoDir:    filepath.Join(baseDir, id),
 		CheckoutID: ComputeCheckoutID(repoRoot),
 	}
+	s.tighten()
+	return s
 }
 
 // ComputeRepoID returns the cache directory name for a repository identity (see ResolveRepoIdentity).
@@ -128,17 +134,17 @@ func (s *Store) RuntimeDir() string {
 	return filepath.Join(s.RepoDir, string(subdirRuntime))
 }
 
-// LoadDeps loads the dependency list for baseKey, returning (nil, nil) if absent or corrupt.
+// LoadDeps loads the dependency list for baseKey, returning (nil, nil) if absent or unusable.
 func (s *Store) LoadDeps(baseKey string) (*DepRecord, error) {
 	p := s.depsPath(baseKey)
 	var rec DepRecord
 	found, err := readJSON(p, &rec)
-	if err != nil || (found && !isValidDepRecord(rec, baseKey)) {
+	if isCorrupt(err) || (found && !isValidDepRecord(rec, baseKey)) {
 		s.reportCorrupt(p, err)
 		_ = os.Remove(p)
 		return nil, nil
 	}
-	if !found {
+	if err != nil || !found {
 		return nil, nil
 	}
 	return &rec, nil
@@ -161,12 +167,12 @@ func (s *Store) LoadEntry(fullKey string) (*Entry, error) {
 	p := s.entryPath(fullKey)
 	var e Entry
 	found, err := readJSON(p, &e)
-	if err != nil || (found && !isValidEntry(e, fullKey)) {
+	if isCorrupt(err) || (found && !isValidEntry(e, fullKey)) {
 		s.reportCorrupt(p, err)
 		_ = os.Remove(p)
 		return nil, nil
 	}
-	if !found {
+	if err != nil || !found {
 		return nil, nil
 	}
 	return &e, nil
@@ -234,11 +240,7 @@ func (s *Store) RecordStats(hits, misses int64, savedMs int64) error {
 	if hits == 0 && misses == 0 && savedMs == 0 {
 		return nil
 	}
-	guard, err := lock.Acquire(filepath.Join(s.LocksDir(), "stats.lock"), nil)
-	if err != nil {
-		return fmt.Errorf("lock stats: %w", err)
-	}
-	defer s.releaseLock(guard, "stats")
+	defer s.releaseLock(s.optionalLock("stats.lock"), "stats")
 
 	st, err := s.LoadStats()
 	if err != nil {
@@ -254,14 +256,18 @@ func (s *Store) RecordStats(hits, misses int64, savedMs int64) error {
 	return nil
 }
 
-// LoadStats reads cumulative stats for this repository, resetting corrupt stats files.
+// LoadStats reads cumulative stats for this repository, resetting corrupt stats files. A file
+// that cannot be read is an error: writing over it would lose the totals.
 func (s *Store) LoadStats() (Stats, error) {
 	var st Stats
 	p := filepath.Join(s.RepoDir, fileStatsName)
 	_, err := readJSON(p, &st)
-	if err != nil {
+	if isCorrupt(err) {
 		_ = os.Remove(p)
 		return Stats{}, nil
+	}
+	if err != nil {
+		return Stats{}, fmt.Errorf("read stats: %w", err)
 	}
 	return st, nil
 }
@@ -278,7 +284,7 @@ func (s *Store) Summary() (Stats, int, int64, error) {
 		_, b := sumDirFiles(filepath.Join(s.RepoDir, string(sub)))
 		totalBytes += b
 	}
-	for _, name := range []string{fileHashesName, fileStatsName, fileQuarantineName} {
+	for _, name := range []string{fileHashesName, fileStatsName, fileQuarantineName, legacyQuarantineName} {
 		if info, err := os.Stat(filepath.Join(s.RepoDir, name)); err == nil && !info.IsDir() {
 			totalBytes += info.Size()
 		}
@@ -305,18 +311,6 @@ func sumDirFiles(dir string) (int, int64) {
 	return count, total
 }
 
-// Clean removes cached data for this repository (or all repositories when all is true).
-func (s *Store) Clean(all bool) error {
-	target := s.RepoDir
-	if all {
-		target = s.BaseDir
-	}
-	if err := os.RemoveAll(target); err != nil {
-		return fmt.Errorf("clean cache %s: %w", target, err)
-	}
-	return nil
-}
-
 // reportCorrupt tells OnCorrupt about a file that could not be read or parsed. A record that
 // parses but belongs to another format version or key is an ordinary miss, not corruption.
 func (s *Store) reportCorrupt(path string, readErr error) {
@@ -325,29 +319,16 @@ func (s *Store) reportCorrupt(path string, readErr error) {
 	}
 }
 
-func readJSON(path string, dst any) (bool, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return false, nil
-		}
-		return false, err
-	}
-	if err := json.Unmarshal(data, dst); err != nil {
-		return false, err
-	}
-	return true, nil
-}
-
 func writeJSONAtomic(path string, src any) error {
 	data, err := json.Marshal(src)
 	if err != nil {
 		return err
 	}
-	return WriteFileAtomic(path, data, 0o644)
+	return WriteFileAtomic(path, data, filePerm)
 }
 
 // WriteFileAtomic writes data to path atomically via a same-directory temp file and a rename.
+// Permissions for group and others are dropped from perm.
 //
 // The file is not flushed to disk first. A flush costs milliseconds per file (a full device
 // flush on macOS), and a run that stores thousands of results spent most of its saving time
@@ -355,7 +336,7 @@ func writeJSONAtomic(path string, src any) error {
 // to parse, and every loader treats that as a miss and reports it.
 func WriteFileAtomic(path string, data []byte, perm os.FileMode) error {
 	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, dirPerm); err != nil {
 		return err
 	}
 	tmp, err := os.CreateTemp(dir, ".tmp-*")
@@ -373,7 +354,7 @@ func WriteFileAtomic(path string, data []byte, perm os.FileMode) error {
 		_ = tmp.Close()
 		return err
 	}
-	if err := tmp.Chmod(perm); err != nil {
+	if err := tmp.Chmod(perm &^ othersPerm); err != nil {
 		_ = tmp.Close()
 		return err
 	}
@@ -385,6 +366,17 @@ func WriteFileAtomic(path string, data []byte, perm os.FileMode) error {
 	}
 	cleanup = false
 	return nil
+}
+
+// optionalLock takes a lock that only spares duplicate work or a lost update: the files it
+// guards are replaced atomically, so without it tc goes on unlocked. Release accepts the nil.
+func (s *Store) optionalLock(name string) *lock.Guard {
+	g, err := lock.Acquire(filepath.Join(s.LocksDir(), name), nil)
+	if err != nil {
+		s.Log.With(runlog.ComponentLock).Warn(runlog.EventCacheWriteFailed,
+			"could not lock "+name+"; going on without the lock", runlog.AttrError, err)
+	}
+	return g
 }
 
 // releaseLock frees a store lock. Closing the lock file frees it even when Release reports
