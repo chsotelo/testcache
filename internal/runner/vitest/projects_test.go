@@ -118,6 +118,8 @@ func plainVitestProjects(t *testing.T, projDir string, extra ...string) (int, []
 
 // TestVitestProjectsColdThenWarm caches every pair except the project tc cannot represent.
 func TestVitestProjectsColdThenWarm(t *testing.T) {
+	// With CI set Vitest colors its output, which splits the text compared below.
+	t.Setenv("NO_COLOR", "1")
 	projDir := setupProjectsFixture(t)
 	code, out, _ := runVitestFixture(t, projDir, false, projectsConfigArgs()...)
 	if code == 0 {

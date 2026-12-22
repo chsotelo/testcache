@@ -122,6 +122,8 @@ func TestRunningAFileDoesNotRunItsNamesakes(t *testing.T) {
 // Vitest before 3.1 has no configureVitest hook. The files with a cached pass must not run
 // again there because one other file has to.
 func TestOnlyTheMissesRunWithoutConfigureVitest(t *testing.T) {
+	// With CI set Vitest colors its output, which splits the text compared below.
+	t.Setenv("NO_COLOR", "1")
 	const older = `import { defineConfig } from 'vitest/config';
 const older = {
   name: 'older-vitest',
