@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"path/filepath"
 	"testing"
-	"time"
 )
 
 // TestUnwritableReportDropsTheRevalidatedPass: a file that runs again and fails must not keep
@@ -12,22 +11,22 @@ import (
 func TestUnwritableReportDropsTheRevalidatedPass(t *testing.T) {
 	parallel(t)
 	p := newProject(t)
-	deadline := time.Now().Add(5 * time.Second)
-	// After the deadline the test puts a directory where the report goes, and fails.
-	p.write("tests/b.test.ts", fmt.Sprintf(`import { mkdirSync } from 'node:fs';
+	path, flip := p.failSwitch()
+	// Once the switch exists the test puts a directory where the report goes, and fails.
+	p.write("tests/b.test.ts", fmt.Sprintf(`import { existsSync, mkdirSync } from 'node:fs';
 import { expect, it } from 'vitest';
 
-it('passes until the deadline', () => {
-  if (Date.now() >= %d) {
+it('passes until the switch exists', () => {
+  if (existsSync(%q)) {
     const report = process.env.TESTCACHE_REPORT_FILE;
     if (report) mkdirSync(report, { recursive: true });
-    expect.fail('past the deadline');
+    expect.fail('the switch exists');
   }
 });
-`, deadline.UnixMilli()))
+`, path))
 	p.same(0, "cold run")
 
-	time.Sleep(time.Until(deadline))
+	flip()
 	config := filepath.Join(p.config, "config.json")
 	writeFile(t, config, `{"revalidateRate":1}`)
 	p.same(1, "revalidation without a report")

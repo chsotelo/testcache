@@ -55,7 +55,7 @@ jobs:
           "$RUNNER_TEMP/tc" verify
           "$RUNNER_TEMP/tc" report --markdown >> "$GITHUB_STEP_SUMMARY"
       - name: Race detector (packages that do not start Vitest)
-        run: go list ./... | grep -v -e /runner/vitest -e /cmd/tc | xargs go test -race
+        run: go list ./... | grep -v -e /runner/vitest -e /cmd/tc -e /differential -e /faults | xargs go test -race
 
   suite:
     name: vitest ${{ matrix.fixture.major }}, node ${{ matrix.node }}, ${{ matrix.os }}

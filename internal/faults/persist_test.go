@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 )
 
 // TestSaveErrorDoesNotHideALaterFailure: one record that cannot be written must not stop tc
@@ -15,16 +14,17 @@ import (
 func TestSaveErrorDoesNotHideALaterFailure(t *testing.T) {
 	parallel(t)
 	p := newProject(t)
-	// b passes until the deadline: a result that changes with nothing tc can see, which is
+	// b passes until the switch exists: a result that changes with nothing tc can see, which is
 	// what revalidation is there to catch.
-	deadline := time.Now().Add(5 * time.Second)
-	p.write("tests/b.test.ts", fmt.Sprintf(`import { expect, it } from 'vitest';
+	path, flip := p.failSwitch()
+	p.write("tests/b.test.ts", fmt.Sprintf(`import { existsSync } from 'node:fs';
+import { expect, it } from 'vitest';
 
-it('passes until the deadline', async () => {
+it('passes until the switch exists', async () => {
   await new Promise((done) => setTimeout(done, 700));
-  expect(Date.now()).toBeLessThan(%d);
+  expect(existsSync(%q)).toBe(false);
 });
-`, deadline.UnixMilli()))
+`, path))
 	p.same(0, "cold run")
 
 	// The record of a cannot be replaced any more: a directory is in its place.
@@ -49,7 +49,7 @@ it('passes until the deadline', async () => {
 		t.Fatalf("expected one dependency record for a.test.ts, found %d", blocked)
 	}
 
-	time.Sleep(time.Until(deadline))
+	flip()
 	config := filepath.Join(p.config, "config.json")
 	writeFile(t, config, `{"revalidateRate":1}`)
 	failed := p.same(1, "revalidation of the file that now fails")

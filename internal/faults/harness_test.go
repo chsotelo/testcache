@@ -140,6 +140,13 @@ func (p *project) write(rel, data string) {
 	writeFile(p.t, filepath.Join(p.dir, rel), data)
 }
 
+// failSwitch returns a path outside the repository, which tc does not track. A test that fails
+// once it exists changes its result with nothing tc can see, however slow the machine is.
+func (p *project) failSwitch() (path string, flip func()) {
+	path = filepath.Join(p.root, "fail-switch")
+	return path, func() { writeFile(p.t, path, "") }
+}
+
 func (p *project) remove(rel string) {
 	p.t.Helper()
 	if err := os.RemoveAll(filepath.Join(p.dir, rel)); err != nil {
