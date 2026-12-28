@@ -58,22 +58,19 @@ jobs:
         run: go list ./... | grep -v -e /runner/vitest -e /cmd/tc -e /differential -e /faults | xargs go test -race
 
   suite:
-    name: vitest ${{ matrix.fixture.major }}, node ${{ matrix.node }}, ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
+    name: vitest ${{ matrix.fixture.major }}, node ${{ matrix.node }}
+    runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest]
         node: [24]
         fixture:
           - { major: 3, dir: fixture-vitest3 }
           - { major: 4, dir: fixture-vitest }
           - { major: 5, dir: fixture-vitest5 }
         include:
-          - { os: ubuntu-latest, node: 22, fixture: { major: 4, dir: fixture-vitest } }
-          - { os: macos-latest, node: 24, fixture: { major: 4, dir: fixture-vitest } }
-          - { os: macos-latest, node: 22, fixture: { major: 3, dir: fixture-vitest3 } }
+          - { node: 22, fixture: { major: 4, dir: fixture-vitest } }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -94,3 +91,28 @@ jobs:
           TC_TEST_FIXTURE: ${{ matrix.fixture.dir }}
           TC_DIFF_SEEDS: 8
         run: go test -timeout 40m ./...
+
+  # Linux runs everything. macOS runs what the platform can change: files and their times,
+  # links, locks, signals, a full disk, the installer and one whole cache cycle.
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    env:
+      PLATFORM_TESTS: >-
+        Disk|ReadOnlyCache|Interrupt|KillDuring|KillMidRun|LeavesNoVitestProcess|Fresh|SavedJustBefore|RunWindow|EditDuringRun|Symlink|SwappedLink|RealPaths|FSRead|MissingFileAndDir|NodeShim|KeyLocks|SmallRun|ConcurrentDedup|CacheEndToEnd
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          check-latest: true
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - name: Install the fixture
+        working-directory: testdata/fixture-vitest
+        run: npm ci
+      - name: Fast packages and the command
+        run: go list ./... | grep -v -e /runner/vitest -e /differential -e /faults | xargs go test
+      - name: Platform tests against Vitest
+        run: go test -run "$PLATFORM_TESTS" ./internal/faults ./internal/runner/vitest

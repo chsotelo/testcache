@@ -84,7 +84,8 @@ The public API tc also uses (`configureVitest` from Vitest 3.1, `createVitest`, 
 `.github/workflows/ci.yml` runs on pull requests and pushes to `main`:
 
 - `gofmt`, `go vet`, `golangci-lint`, `govulncheck`, `shellcheck` on `scripts/`, the JavaScript unit tests (run by the `tc` of that commit with the cache of earlier runs, then by `tc verify`), and the race detector on the packages that do not start Vitest;
-- the Go tests against each fixture: all three on Linux with Node 24, plus Linux with Node 22 (Vitest 4) and macOS with Node 24 (Vitest 4) and Node 22 (Vitest 3).
+- the Go tests against each fixture on Linux: all three with Node 24, plus Node 22 with Vitest 4;
+- a short macOS job: the fast packages, `cmd/tc`, and the tests of files, links, locks, signals and disks (`PLATFORM_TESTS` in the workflow). Add a test there when it covers something macOS does differently. Run the whole suite on a Mac before a release.
 
 ## Release
 
