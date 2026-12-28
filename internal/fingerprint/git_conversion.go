@@ -3,7 +3,6 @@ package fingerprint
 import (
 	"bytes"
 	"os"
-	"os/exec"
 	"path"
 	"path/filepath"
 	"strings"
@@ -21,10 +20,10 @@ type conversionSettings struct {
 func loadConversionSettings(repoRoot string) conversionSettings {
 	var s conversionSettings
 	// Exit status 1 means no such setting, which leaves the output empty.
-	out, _ := exec.Command("git", "-C", repoRoot, "config", "-z", "--get-regexp",
+	out, _ := gitCommand(repoRoot, nil, "config", "-z", "--get-regexp",
 		`^core\.(autocrlf|eol|attributesfile|checkstat|trustctime)$`).Output()
 	global := defaultAttributesFile()
-	for _, rec := range bytes.Split(out, []byte{0}) {
+	for rec := range bytes.SplitSeq(out, []byte{0}) {
 		key, value, _ := strings.Cut(string(rec), "\n")
 		lower := strings.ToLower(value)
 		switch strings.ToLower(key) {
@@ -41,7 +40,7 @@ func loadConversionSettings(repoRoot string) conversionSettings {
 		}
 	}
 	s.attributeFiles = []string{global}
-	info, err := exec.Command("git", "-C", repoRoot, "rev-parse", "--git-path", "info/attributes").Output()
+	info, err := gitCommand(repoRoot, nil, "rev-parse", "--git-path", "info/attributes").Output()
 	if err != nil {
 		s.config = true
 		return s
@@ -110,7 +109,7 @@ func (s conversionSettings) converts(repoRoot string, tracked map[string]string,
 // "text" and "eol" count whatever their value: a file rewritten with other line endings is
 // normalized on check-in and reported unmodified.
 func attributesConvert(data []byte) bool {
-	for _, line := range strings.Split(string(data), "\n") {
+	for line := range strings.SplitSeq(string(data), "\n") {
 		fields := strings.Fields(line)
 		if len(fields) < 2 || strings.HasPrefix(fields[0], "#") {
 			continue

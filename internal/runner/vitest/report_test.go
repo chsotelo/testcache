@@ -103,21 +103,6 @@ func TestVitestPartialHitPrintsTotalsAndHint(t *testing.T) {
 	}
 }
 
-func TestWallSharesAddUpToTheRunTime(t *testing.T) {
-	mods := []reportModule{{DurationMs: 300}, {DurationMs: 100}, {DurationMs: 600}}
-	b := moduleBatch{req: persistResultsRequest{wallMs: 400}, sumDurMs: sumModuleDurations(mods), shareMs: 133}
-	var total int64
-	for _, m := range mods {
-		total += b.wallShareOf(m)
-	}
-	if total != 400 {
-		t.Fatalf("shares add up to %dms, the run took 400ms", total)
-	}
-	if got := savedByHit(0, 250); got != 250 {
-		t.Fatalf("an entry without a share must fall back to its own duration, got %d", got)
-	}
-}
-
 // A file whose tests were all skipped is counted as skipped, the way Vitest counts it, and
 // never as failed: the combined total must not invent a failure the run did not have.
 func TestTallyCountsSkippedFilesApart(t *testing.T) {

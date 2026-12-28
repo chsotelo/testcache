@@ -100,8 +100,8 @@ func TestHasherCleanVsDirtyAndKeys(t *testing.T) {
 		t.Fatalf("expected env change to invalidate baseKey")
 	}
 
-	f1 := ComputeFullKey(b1, []cache.DepHash{{Path: "src/a.ts", Hash: "h1"}})
-	f2 := ComputeFullKey(b1, []cache.DepHash{{Path: "src/a.ts", Hash: "h2"}})
+	f1 := ComputeFullKeyWithInputs(FullKeyInputs{BaseKey: b1, Deps: []cache.DepHash{{Path: "src/a.ts", Hash: "h1"}}})
+	f2 := ComputeFullKeyWithInputs(FullKeyInputs{BaseKey: b1, Deps: []cache.DepHash{{Path: "src/a.ts", Hash: "h2"}}})
 	if f1 == f2 {
 		t.Fatalf("expected dep hash change to invalidate fullKey")
 	}
@@ -135,8 +135,8 @@ func TestHasherDirectoryAndEnvKeys(t *testing.T) {
 		t.Fatalf("expected dir hash change after adding entry: %q == %q", oneFileDirHash, emptyDirHash)
 	}
 
-	k1 := ComputeFullKeyWithEnv("base", nil, []EnvPair{{Key: "FOO", Set: false}})
-	k2 := ComputeFullKeyWithEnv("base", nil, []EnvPair{{Key: "FOO", Value: "bar", Set: true}})
+	k1 := ComputeFullKeyWithInputs(FullKeyInputs{BaseKey: "base", Envs: []EnvPair{{Key: "FOO", Set: false}}})
+	k2 := ComputeFullKeyWithInputs(FullKeyInputs{BaseKey: "base", Envs: []EnvPair{{Key: "FOO", Value: "bar", Set: true}}})
 	if k1 == k2 {
 		t.Fatalf("expected env set vs unset to produce different full keys")
 	}

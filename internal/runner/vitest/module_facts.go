@@ -8,13 +8,15 @@ import (
 
 // moduleFacts lists inputs V8 coverage cannot show. wrapper.config.mjs extracts the first ones
 // from each module's source in the Vite main process: modules imported only for their side
-// effects, the __mocks__ paths whose presence decides how a factory-less vi.mock resolves and
-// the targets of `export * from`. main-hooks.cjs adds what loading and transforming the module
+// effects, the modules a vi.mock names, the __mocks__ paths whose presence decides how a
+// factory-less one resolves and the targets of `export * from`. main-hooks.cjs adds what loading and transforming the module
 // read.
 type moduleFacts struct {
 	BareImports    []string `json:"bareImports"`
 	MockCandidates []string `json:"mockCandidates"`
-	StarTargets    []string `json:"starTargets"`
+	// MockTargets are the modules a vi.mock names: only their existence matters.
+	MockTargets []string `json:"mockTargets"`
+	StarTargets []string `json:"starTargets"`
 	// ExternalStar is set for a module that re-exports everything of an installed package.
 	ExternalStar bool     `json:"externalStar"`
 	Reads        []string `json:"reads"`
@@ -45,6 +47,7 @@ type loadedFacts struct {
 	// sideEffects are the bare-import targets alone: their globs count like an executed
 	// module's.
 	sideEffects []string
+	mocked      []string
 	reads       []string
 	lists       []string
 	uncacheable string
@@ -66,6 +69,7 @@ func (idx *moduleFactsIndex) collect(loadedModules []string) loadedFacts {
 		}
 		out.sideEffects = append(out.sideEffects, facts.BareImports...)
 		out.modules = append(append(out.modules, facts.BareImports...), facts.MockCandidates...)
+		out.mocked = append(out.mocked, facts.MockTargets...)
 		out.reads = append(out.reads, facts.Reads...)
 		out.lists = append(out.lists, facts.Lists...)
 		if out.uncacheable == "" {

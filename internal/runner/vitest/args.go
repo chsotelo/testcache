@@ -118,6 +118,10 @@ func (p *ParsedArgs) settle() {
 	}
 	// Without run or --run, `vitest related` and `--changed` watch on a terminal: leave them
 	// to Vitest.
+	// Vitest shards the related files; tc would shard before it knows which those are.
+	if p.Related && p.Shard.active() {
+		p.bypass("--shard with related or --changed")
+	}
 	if p.Related && !p.SawRun {
 		p.bypass("related and --changed without --run")
 	}

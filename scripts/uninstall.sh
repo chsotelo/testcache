@@ -28,23 +28,19 @@ case "${1:-}" in
   *) echo "usage: $0 [--keep-binary]" >&2; exit 2 ;;
 esac
 
-# Both files are checked before either is changed.
-for rc in "$ZSHENV" "$HOME/.bashrc"; do
-  check_rc "$rc" || exit 1
+# Every file with a block is checked before any is changed.
+for rc in "${ALL_RC[@]}"; do
+  target="$(resolve_link "$rc")" || exit 1
+  if has_block "$target"; then check_rc "$rc" || exit 1; fi
 done
-for rc in "$ZSHENV" "$HOME/.bashrc"; do
+for rc in "${ALL_RC[@]}"; do
   if remove_block "$rc"; then
     echo "Removed the tc block from $rc (open a new shell, or: unset pnpm_config_script_shell)"
   fi
 done
 
 if command -v npm >/dev/null 2>&1; then
-  # npm 11 refuses `npm config get script-shell` ("protected"): read the file directly.
-  npmrc="$(npm config get userconfig 2>/dev/null || echo "$HOME/.npmrc")"
-  current=""
-  if [ -f "$npmrc" ]; then
-    current="$(sed -n 's/^[[:space:]]*script-shell[[:space:]]*=[[:space:]]*//p' "$npmrc" | tail -1)"
-  fi
+  current="$(npmrc_shell "$(user_npmrc)")"
   if [ -n "$current" ] && { [ "$current" = "$TC_SHELL" ] || [ "$current" -ef "$TC_SHELL" ]; }; then
     npm config delete script-shell --location=user
     echo "Removed script-shell from the user .npmrc"
@@ -64,7 +60,10 @@ fi
 
 # Anything still pointing at tc-shell that this script did not write (e.g. added by hand).
 leftover=""
-for rc in "$HOME/.npmrc" "$ZSHENV" "$HOME/.zprofile" "$HOME/.zshrc" "$HOME/.bashrc" "$HOME/.profile"; do
+npmrcs=("$HOME/.npmrc")
+userrc="$(user_npmrc)"
+[ "$userrc" = "$HOME/.npmrc" ] || npmrcs+=("$userrc")
+for rc in "${npmrcs[@]}" "$HOME/.zprofile" "$HOME/.zshrc" "${ALL_RC[@]}"; do
   if [ -f "$rc" ] && grep -q 'tc-shell' "$rc"; then
     leftover="$leftover $rc"
   fi

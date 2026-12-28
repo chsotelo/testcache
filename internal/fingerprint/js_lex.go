@@ -58,14 +58,20 @@ type jsLexer struct {
 	doubt bool
 	// lineStarts are the output offsets of the words that open a top-level line.
 	lineStarts []int
+	// record keeps the code tokens and the starts of JSX elements (see loadbodies.go).
+	record bool
+	toks   []jsToken
+	jsx    []int
 }
 
-func normalizeJS(src []byte, canJSX bool) NormalizeResult {
-	l := jsLexer{
+// lexJS runs the lexer over src to the end, or to the first thing it cannot read.
+func lexJS(src []byte, canJSX, record bool) *jsLexer {
+	l := &jsLexer{
 		src:     src,
 		canJSX:  canJSX,
 		mode:    modeCode,
 		prevTok: tokStart,
+		record:  record,
 	}
 	l.out.Grow(len(src))
 	l.scanHashbang()
@@ -79,6 +85,17 @@ func normalizeJS(src []byte, canJSX bool) NormalizeResult {
 			l.stepJSXChildren()
 		}
 	}
+	return l
+}
+
+func (l *jsLexer) noteJSX() {
+	if l.record {
+		l.jsx = append(l.jsx, l.out.Len())
+	}
+}
+
+func normalizeJS(src []byte, canJSX bool) NormalizeResult {
+	l := lexJS(src, canJSX, false)
 	if l.errReason != "" {
 		return NormalizeResult{Data: src, OK: false, Reason: l.errReason}
 	}
@@ -193,6 +210,10 @@ func (l *jsLexer) emitOrStripComment(full, body []byte, hasNL bool) {
 }
 
 func (l *jsLexer) emitCodeTok(tok []byte, kind tokKind, hdr string) {
+	if l.record {
+		l.trivia.flush(&l.out, false)
+		l.toks = append(l.toks, jsToken{l.out.Len(), l.out.Len() + len(tok)})
+	}
 	l.trivia.emit(&l.out, tok, false)
 	l.prevTok = kind
 	l.stmtHdr = hdr

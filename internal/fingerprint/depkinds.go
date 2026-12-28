@@ -27,6 +27,11 @@ const (
 	shadowDepMark = "\x00res"
 	// manifestDepMark: the fields of a package.json that decide how imports resolve.
 	manifestDepMark = "\x00pkg"
+	// loadDepMark: what runs when a module is merely loaded (see loadshape.go).
+	loadDepMark = "\x00load"
+	// loadSetDepMark: the modules a test loaded without using. The path is the id of a
+	// stored list, which only the cache layer can read.
+	loadSetDepMark = "\x00loads"
 )
 
 // DepKind is what a dependency stands for.
@@ -41,6 +46,8 @@ const (
 	DepTree     DepKind = treeDepMark
 	DepShadow   DepKind = shadowDepMark
 	DepManifest DepKind = manifestDepMark
+	DepLoad     DepKind = loadDepMark
+	DepLoadSet  DepKind = loadSetDepMark
 )
 
 // JoinDep marks a path with the kind of dependency on it.
@@ -51,7 +58,7 @@ func JoinDep(path string, kind DepKind) string {
 // SplitDep returns the path behind a dependency and its kind. The reads of a JSON file are
 // told apart by SplitJSONReads, and are plain here.
 func SplitDep(dep string) (string, DepKind) {
-	for _, kind := range []DepKind{DepRaw, DepLink, DepMode, DepTree, DepShadow, DepManifest} {
+	for _, kind := range []DepKind{DepRaw, DepLink, DepMode, DepTree, DepShadow, DepManifest, DepLoad, DepLoadSet} {
 		if p, ok := strings.CutSuffix(dep, string(kind)); ok {
 			return p, kind
 		}
@@ -81,6 +88,10 @@ func (h *Hasher) HashRecordedDep(dep string) (string, error) {
 		return hashTree(abs)
 	case DepManifest:
 		return h.hashManifest(abs)
+	case DepLoad:
+		return h.HashLoad(abs)
+	case DepLoadSet:
+		return "", fmt.Errorf("the list of loaded modules %s must be expanded first", rel)
 	default:
 		return h.HashFile(abs)
 	}
@@ -252,18 +263,18 @@ func (h *Hasher) TrackedLinks() []string {
 // parseTrackedLinks reads the symlinks (mode 120000) out of `git ls-files -s [-v] -z` output.
 func parseTrackedLinks(data []byte) []string {
 	var out []string
-	for _, rec := range bytes.Split(data, []byte{0}) {
-		tab := bytes.IndexByte(rec, '\t')
-		if tab < 0 {
+	for rec := range bytes.SplitSeq(data, []byte{0}) {
+		before, after, ok := bytes.Cut(rec, []byte{'\t'})
+		if !ok {
 			continue
 		}
 		// With -v a one-letter tag comes before the mode.
-		meta := strings.Fields(string(rec[:tab]))
+		meta := strings.Fields(string(before))
 		if len(meta) == 4 {
 			meta = meta[1:]
 		}
 		if len(meta) > 0 && meta[0] == "120000" {
-			out = append(out, filepath.ToSlash(string(rec[tab+1:])))
+			out = append(out, filepath.ToSlash(string(after)))
 		}
 	}
 	sort.Strings(out)

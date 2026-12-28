@@ -49,7 +49,7 @@ func canonicalizeJSON(doc map[string]json.RawMessage) ([]byte, error) {
 
 func dropTimestampLines(data []byte) []byte {
 	var kept [][]byte
-	for _, line := range bytes.Split(data, []byte("\n")) {
+	for line := range bytes.SplitSeq(data, []byte("\n")) {
 		if !bytes.HasPrefix(bytes.TrimSpace(line), []byte(markerTimestampKey+":")) {
 			kept = append(kept, line)
 		}

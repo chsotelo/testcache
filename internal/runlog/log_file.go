@@ -184,7 +184,7 @@ func (l Log) ReadAll() ([]LoggedRun, error) {
 // parseLines decodes JSONL, skipping blank and unparsable lines.
 func parseLines(data []byte) []LoggedRun {
 	var out []LoggedRun
-	for _, raw := range bytes.Split(data, []byte("\n")) {
+	for raw := range bytes.SplitSeq(data, []byte("\n")) {
 		if len(bytes.TrimSpace(raw)) == 0 {
 			continue
 		}

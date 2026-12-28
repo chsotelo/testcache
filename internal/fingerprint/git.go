@@ -2,8 +2,8 @@ package fingerprint
 
 import (
 	"bytes"
+	"errors"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -67,11 +67,11 @@ func LoadGitState(repoRoot string) *GitState {
 		defer wg.Done()
 		// -v tags the files git no longer checks: "S" skip-worktree, lower case
 		// assume-unchanged.
-		lsOut, lsErr = exec.Command("git", "-C", repoRoot, "ls-files", "-s", "-v", "-z").Output()
+		lsOut, lsErr = gitCommand(repoRoot, nil, "ls-files", "-s", "-v", "-z").Output()
 	}()
 	go func() {
 		defer wg.Done()
-		statusOut, statusErr = exec.Command("git", "-C", repoRoot, "status", "--porcelain", "-z").Output()
+		statusOut, statusErr = gitStatus(repoRoot)
 	}()
 	go func() {
 		defer wg.Done()
@@ -96,6 +96,16 @@ func LoadGitState(repoRoot string) *GitState {
 		DirtyExact:    exact,
 		DirtyPrefixes: prefixes,
 	}
+}
+
+// gitStatus lists what differs from the index. Submodules are left out: their files are not
+// in the blob table, and looking inside one would run git under its own configuration.
+func gitStatus(repoRoot string) ([]byte, error) {
+	overrides, ok := filterOverrides(repoRoot)
+	if !ok {
+		return nil, errors.New("git filters cannot be turned off")
+	}
+	return gitCommand(repoRoot, overrides, "status", "--porcelain", "-z", "--ignore-submodules=all").Output()
 }
 
 // SnapshotCovers reports whether a file last modified at mtime was certainly seen by the git
@@ -129,7 +139,7 @@ func (g *GitState) CleanBlobHash(relSlashPath string) (string, bool) {
 // was told not to check.
 func ParseLsFilesZ(data []byte) map[string]string {
 	blobs := make(map[string]string)
-	for _, rec := range bytes.Split(data, []byte{0}) {
+	for rec := range bytes.SplitSeq(data, []byte{0}) {
 		if len(rec) == 0 {
 			continue
 		}

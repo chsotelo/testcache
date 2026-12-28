@@ -77,11 +77,11 @@ func LookupEnvValue(key string) (string, bool) {
 // DescribeEnvNamesChange lists the names added to and removed from a recorded EnvNamesKey value.
 func DescribeEnvNamesChange(oldValue, curValue string) string {
 	old := map[string]struct{}{}
-	for _, n := range strings.Split(oldValue, envNamesSeparator) {
+	for n := range strings.SplitSeq(oldValue, envNamesSeparator) {
 		old[n] = struct{}{}
 	}
 	var parts []string
-	for _, n := range strings.Split(curValue, envNamesSeparator) {
+	for n := range strings.SplitSeq(curValue, envNamesSeparator) {
 		if _, ok := old[n]; !ok {
 			parts = append(parts, "+"+n)
 		}
@@ -118,7 +118,7 @@ func CollectAllowlistedEnv(extraKeys []string) []EnvPair {
 	pairs := make([]EnvPair, 0, len(keys)+2)
 	pairs = append(pairs, nodeOptionsPair())
 	for k := range keys {
-		v, ok := os.LookupEnv(k)
+		v, ok := LookupEnvValue(k)
 		pairs = append(pairs, EnvPair{Key: k, Value: v, Set: ok})
 	}
 	zone := ReadSystemTimezone(localtimePath)

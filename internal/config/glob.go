@@ -34,7 +34,7 @@ func validateGlobs(patterns []string) error {
 			return fmt.Errorf("%q: %w", pattern, err)
 		}
 		for _, alt := range alternatives {
-			for _, segment := range strings.Split(filepath.ToSlash(alt), "/") {
+			for segment := range strings.SplitSeq(filepath.ToSlash(alt), "/") {
 				if _, err := filepath.Match(segment, ""); err != nil {
 					return fmt.Errorf("%q: %w", pattern, err)
 				}

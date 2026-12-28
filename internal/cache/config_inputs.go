@@ -15,18 +15,24 @@ type ConfigInputs struct {
 	FormatVersion string   `json:"formatVersion"`
 	Key           string   `json:"key"`
 	Files         []string `json:"files"`
-	EnvDir        string   `json:"envDir,omitempty"`
-	EnvKeys       []string `json:"envKeys,omitempty"`
+	// Root is the resolved Vite root, which a config may point away from the project root.
+	Root    string   `json:"root,omitempty"`
+	EnvDir  string   `json:"envDir,omitempty"`
+	EnvKeys []string `json:"envKeys,omitempty"`
 	// Projects are the Vitest projects the last run resolved. The next run keys each
 	// (project, file) pair against them before it starts Vitest.
 	Projects []ConfigProject `json:"projects,omitempty"`
+	// RerunTriggers are the resolved forceRerunTriggers; nil means unknown, empty means none.
+	RerunTriggers []string `json:"rerunTriggers"`
 }
 
-// ConfigProject is one resolved Vitest project: its name, its root relative to the repository,
-// the hash of the config fields that change a result, and why it cannot be cached, if so.
+// ConfigProject is one resolved Vitest project: its name, its root and envDir relative to the
+// repository (an empty envDir loads no .env file), the hash of the config fields that change a
+// result, and why it cannot be cached, if so.
 type ConfigProject struct {
 	Name       string `json:"name"`
 	Root       string `json:"root,omitempty"`
+	EnvDir     string `json:"envDir,omitempty"`
 	ConfigFile string `json:"configFile,omitempty"`
 	ConfigHash string `json:"configHash,omitempty"`
 	Reason     string `json:"reason,omitempty"`

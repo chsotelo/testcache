@@ -24,29 +24,35 @@ type runEnv struct {
 	node         nodeVersionInfo
 	nodeVer      string
 	nodeUncached bool
+	mode         string
 	cfgInputsKey string
 	cfgInputs    *cache.ConfigInputs
-	discovery    *discoveryMemo
-	envPairs     []fingerprint.EnvPair
-	quarantine   *quarantineIndex
+	// launcher identifies a node_modules/.bin/vitest that is not the package's own file.
+	launcher   string
+	discovery  *discoveryMemo
+	envPairs   []fingerprint.EnvPair
+	quarantine *quarantineIndex
 	// log reports what happens during the run; see runlog.Logger.
 	log *runlog.Logger
 	// projects describes the Vitest projects the last run resolved. Zero value means the
 	// config declares none, and every key stays what a suite without projects computes.
 	projects projectScope
+	// projectMemo holds projectInputHashes results for the current project files.
+	projectMemo map[string][]cache.DepHash
 	// trace is nil unless the caller keeps a run log; its methods accept a nil receiver.
 	trace *runlog.Trace
-	// paths is created by realPaths when the first result of a run is stored.
-	paths *realPaths
 	// runMemo is created by memo on the first dependency hashed.
 	runMemo *runMemo
 }
 
+// realPaths is part of the run memo: where a symlink led before Vitest ran says nothing
+// about where it leads after.
 func (e *runEnv) realPaths() *realPaths {
-	if e.paths == nil {
-		e.paths = newRealPaths(e.proj.RepoRoot, e.store.RuntimeDir())
+	memo := e.memo()
+	if memo.paths == nil {
+		memo.paths = newRealPaths(e.proj.RepoRoot, e.store.RuntimeDir())
 	}
-	return e.paths
+	return memo.paths
 }
 
 // discoveryMemo remembers which discovery record this process used.
@@ -102,10 +108,12 @@ func (r *Runner) prepareEnv(workDir string, parsed ParsedArgs, allowNode bool, l
 		node:         node,
 		nodeVer:      node.version,
 		nodeUncached: node.uncached,
-		cfgInputsKey: cache.ConfigInputsKey(relSlashPath(proj.RepoRoot, proj.ProjectRoot), relSlashPath(proj.RepoRoot, proj.BaseConfigFile), parsed.Mode, ""),
+		mode:         parsed.Mode,
 		quarantine:   loadQuarantineIndex(store),
 		log:          log,
+		launcher:     launcherIdentity(proj),
 	}
+	env.cfgInputsKey = env.inputsKey("")
 	env.cfgInputs = store.LoadConfigInputs(env.cfgInputsKey)
 	if err := env.loadBaseInputs(); err != nil {
 		return nil, err
@@ -121,6 +129,8 @@ func (e *runEnv) loadBaseInputs() error {
 		return err
 	}
 	e.proj.ProjectFiles = files
+	// A new map, not a cleared one: copies of the env share the old one.
+	e.projectMemo = make(map[string][]cache.DepHash)
 	envKeys := e.cfg.Env
 	if e.cfgInputs != nil {
 		envKeys = append(append([]string(nil), envKeys...), e.cfgInputs.EnvKeys...)
@@ -131,16 +141,21 @@ func (e *runEnv) loadBaseInputs() error {
 	return nil
 }
 
+// inputsKey identifies the recorded main-process inputs of a project of this config and mode,
+// or of the whole run when project is empty.
+func (e *runEnv) inputsKey(project string) string {
+	return cache.ConfigInputsKey(relSlashPath(e.proj.RepoRoot, e.proj.ProjectRoot),
+		relSlashPath(e.proj.RepoRoot, e.proj.BaseConfigFile), e.mode, project)
+}
+
 // loadProjectInputs reads the main-process files recorded for each Vitest project, so a key
 // computed before the run already covers that project's own setup files.
 func (e *runEnv) loadProjectInputs() {
 	if !e.projects.active {
 		return
 	}
-	root := relSlashPath(e.proj.RepoRoot, e.proj.ProjectRoot)
-	configFile := relSlashPath(e.proj.RepoRoot, e.proj.BaseConfigFile)
 	for name, id := range e.projects.byName {
-		rec := e.store.LoadConfigInputs(cache.ConfigInputsKey(root, configFile, "", name))
+		rec := e.store.LoadConfigInputs(e.inputsKey(name))
 		if rec == nil {
 			continue
 		}

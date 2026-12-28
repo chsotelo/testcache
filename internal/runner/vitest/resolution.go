@@ -31,6 +31,13 @@ type runMemo struct {
 	listings map[string]map[string]bool
 	modules  map[string][]string
 	dirs     map[string][]string
+	// sets and derived are keyed by the id of a list of loaded modules, rejected by the
+	// dependency on it (see run_window.go).
+	sets     map[string][]string
+	derived  map[string][]string
+	rejected map[string]string
+	links    []string
+	paths    *realPaths
 }
 
 func (e *runEnv) memo() *runMemo {
@@ -38,6 +45,7 @@ func (e *runEnv) memo() *runMemo {
 		e.runMemo = &runMemo{
 			hasher: e.hasher, digests: map[string]string{}, listings: map[string]map[string]bool{},
 			modules: map[string][]string{}, dirs: map[string][]string{},
+			sets: map[string][]string{}, derived: map[string][]string{}, rejected: map[string]string{},
 		}
 	}
 	return e.runMemo
@@ -50,7 +58,13 @@ func (e *runEnv) hashDep(dep string) (string, error) {
 	if digest, ok := memo.digests[dep]; ok {
 		return digest, nil
 	}
-	digest, err := e.hasher.HashRecordedDep(dep)
+	var digest string
+	var err error
+	if id, kind := fingerprint.SplitDep(dep); kind == fingerprint.DepLoadSet {
+		digest, err = e.hashLoadSet(id)
+	} else {
+		digest, err = e.hasher.HashRecordedDep(dep)
+	}
 	if err == nil {
 		memo.digests[dep] = digest
 	}
@@ -79,10 +93,16 @@ func (e *runEnv) hashTestDeps(recorded []string) ([]cache.DepHash, bool) {
 // It is empty for most tests.
 func (e *runEnv) derivedDeps(recorded []string) []string {
 	var out []string
-	links := e.hasher.TrackedLinks()
+	links := e.projectLinks()
 	for _, dep := range recorded {
 		rel, kind := fingerprint.SplitDep(dep)
-		if kind != fingerprint.DepPlain || !isScriptModule(rel) || strings.ContainsRune(rel, 0) {
+		if kind == fingerprint.DepLoadSet {
+			out = append(out, e.loadSetDerived(rel)...)
+			continue
+		}
+		// A script recorded by its mode is the test file or a mocked module: resolved like any
+		// other, though its content is not a dependency.
+		if (kind != fingerprint.DepPlain && kind != fingerprint.DepMode) || !isScriptModule(rel) || strings.ContainsRune(rel, 0) {
 			continue
 		}
 		out = append(out, e.moduleResolutionDeps(rel)...)
@@ -187,7 +207,26 @@ func (e *runEnv) tsconfigDeps(rel string) []string {
 	return out
 }
 
-// linksInto returns the tracked symlinks that lead to a module or a directory above it: the
+// projectLinks lists the symlinks git tracks and those the walk of the project met, once.
+func (e *runEnv) projectLinks() []string {
+	memo := e.memo()
+	if memo.links != nil {
+		return memo.links
+	}
+	links := append([]string{}, e.hasher.TrackedLinks()...)
+	if e.discovery != nil {
+		for _, p := range e.discovery.walked.links {
+			if rel := relSlashPath(e.proj.RepoRoot, p); rel != ".." && !strings.HasPrefix(rel, "../") {
+				links = append(links, rel)
+			}
+		}
+	}
+	sort.Strings(links)
+	memo.links = slices.Compact(links)
+	return memo.links
+}
+
+// linksInto returns the symlinks that lead to a module or a directory above it: the
 // runtime names a module by its real path, so pointing the link elsewhere leaves the recorded
 // files untouched.
 func (e *runEnv) linksInto(links []string, rel string) []string {

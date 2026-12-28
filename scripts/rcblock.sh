@@ -1,8 +1,49 @@
-# Sourced by install.sh and uninstall.sh: safe edits of the managed block in a shell rc file.
-# A file that is a symlink (dotfiles) is edited where it points to, keeping its mode.
+# shellcheck shell=bash
+# Sourced by install.sh and uninstall.sh, which set ZSHENV first: safe edits of the managed
+# block in a shell rc file, and reading of the user .npmrc. A file that is a symlink
+# (dotfiles) is edited where it points to, keeping its mode.
 
 BLOCK_BEGIN="# >>> testcache (tc) >>>"
 BLOCK_END="# <<< testcache (tc) <<<"
+
+# Every file a tc block may be in. bash login shells read the first of the last three.
+# shellcheck disable=SC2034
+ALL_RC=("$ZSHENV" "$HOME/.bashrc" "$HOME/.bash_profile" "$HOME/.bash_login" "$HOME/.profile")
+
+# shell_quote prints $1 as one POSIX shell word that nothing inside can expand.
+shell_quote() {
+  printf "'"
+  printf '%s' "$1" | sed "s/'/'\\\\''/g"
+  printf "'"
+}
+
+user_npmrc() {
+  if command -v npm >/dev/null 2>&1; then
+    npm config get userconfig 2>/dev/null || echo "$HOME/.npmrc"
+  else
+    echo "${NPM_CONFIG_USERCONFIG:-$HOME/.npmrc}"
+  fi
+}
+
+# npmrc_shell prints the script-shell of the npmrc file $1, unquoted, as npm reads it. npm 11
+# refuses `npm config get script-shell` ("protected"), so the file is read directly.
+npmrc_shell() {
+  local value
+  [ -f "$1" ] || return 0
+  value="$(sed -n 's/^[[:space:]]*script-shell[[:space:]]*=[[:space:]]*//p' "$1" | tail -1)"
+  value="${value%"${value##*[![:space:]]}"}"
+  case "$value" in
+    \"*\") value="${value#?}"; value="$(printf '%s' "${value%?}" | sed 's/\\\(["\\]\)/\1/g')" ;;
+    \'*\') value="${value#?}"; value="${value%?}" ;;
+  esac
+  # The patterns match the text as written in the file.
+  # shellcheck disable=SC2016,SC2088
+  case "$value" in
+    '~/'*) value="$HOME/${value#??}" ;;
+    '${HOME}/'*) value="$HOME/${value#*/}" ;;
+  esac
+  printf '%s\n' "$value"
+}
 
 # resolve_link prints the file a chain of symlinks ends at.
 resolve_link() {
@@ -21,6 +62,12 @@ resolve_link() {
 
 has_block() {
   [ -f "$1" ] && grep -qxF "$BLOCK_BEGIN" "$1"
+}
+
+# block_has_preload is true when the tc block of $1 activates the Node preload.
+block_has_preload() {
+  [ -f "$1" ] && awk -v b="$BLOCK_BEGIN" -v e="$BLOCK_END" '
+    $0==b{on=1} $0==e{on=0} on && /^export TC_NODE_PRELOAD=/{found=1} END{exit !found}' "$1"
 }
 
 # check_rc fails, before anything is changed, when a file cannot be edited safely: without the

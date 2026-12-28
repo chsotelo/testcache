@@ -13,8 +13,10 @@ import (
 // A cache entry stands for one (project, test file) pair, so two projects that run the same
 // file keep two entries and two results.
 type projectIdentity struct {
-	name       string
-	root       string
+	name string
+	root string
+	// envDir is where Vite loads this project's .env files from, "" when it loads none.
+	envDir     string
 	configFile string
 	// configHash covers the resolved config fields that change a result: name, root, dir,
 	// environment, setupFiles, include/exclude, define, alias, pool options.
@@ -76,7 +78,9 @@ func printedPath(cliRoot string, id projectIdentity, absPath string) string {
 type reportedProject struct {
 	Name       string          `json:"name"`
 	Root       string          `json:"root"`
+	EnvDir     string          `json:"envDir"`
 	ConfigFile string          `json:"configFile"`
+	EnvFiles   []string        `json:"envFiles"`
 	Browser    bool            `json:"browser"`
 	Reason     string          `json:"reason"`
 	Config     json.RawMessage `json:"config"`
@@ -95,6 +99,9 @@ func (e *runEnv) adoptReportedProjects(projects []reportedProject) {
 			root:       resolveRealPath(reported.Root),
 			configFile: reported.ConfigFile,
 			reason:     reported.Reason,
+		}
+		if reported.EnvDir != "" {
+			id.envDir = resolveRealPath(reported.EnvDir)
 		}
 		if id.cacheable() {
 			id.configHash = hashResolvedConfig(reported.Config)

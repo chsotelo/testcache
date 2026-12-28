@@ -82,13 +82,14 @@ func indexImportGlobs(rawJSON json.RawMessage) *importGlobIndex {
 	return &importGlobIndex{byImporter: out}
 }
 
-func collectTestGlobs(req collectGlobsRequest) []cache.GlobDep {
+// collectTestGlobs returns the globs a test depends on, and why it cannot be cached when one
+// of them cannot be listed.
+func collectTestGlobs(req collectGlobsRequest) (out []cache.GlobDep, uncacheable string) {
 	if !req.globIndex.hasRecords() {
-		return nil
+		return nil, ""
 	}
 	seenImporters := make(map[string]struct{}, len(req.importers)+1)
 	seenGlobs := make(map[string]struct{})
-	var out []cache.GlobDep
 
 	candidates := append([]string{req.absTestPath}, req.importers...)
 	for _, rawImp := range candidates {
@@ -98,21 +99,24 @@ func collectTestGlobs(req collectGlobsRequest) []cache.GlobDep {
 		}
 		seenImporters[imp] = struct{}{}
 		for _, rec := range req.globIndex.lookupImporter(imp) {
-			out = appendRecordGlobs(out, seenGlobs, appendGlobRequest{
+			var outside string
+			out, outside = appendRecordGlobs(out, seenGlobs, appendGlobRequest{
 				repoRoot: req.repoRoot, imp: imp, rec: rec,
 			})
+			uncacheable = firstReason(uncacheable, outside)
 		}
 	}
 	sortGlobDeps(out)
-	return out
+	return out, uncacheable
 }
 
-func appendRecordGlobs(out []cache.GlobDep, seen map[string]struct{}, req appendGlobRequest) []cache.GlobDep {
+func appendRecordGlobs(out []cache.GlobDep, seen map[string]struct{}, req appendGlobRequest) (deps []cache.GlobDep, outside string) {
 	relImp := relSlashPath(req.repoRoot, req.imp)
 	negated := normalizeNegatedGlobs(req.repoRoot, req.rec.Negated)
 	for _, aff := range req.rec.Affirmed {
 		relBase := relSlashPath(req.repoRoot, resolveRealPath(aff.StaticBase))
-		if strings.HasPrefix(relBase, string(parentPrefix)) {
+		if relBase == string(parentPrefix) || strings.HasPrefix(relBase, string(parentPrefix)+"/") {
+			outside = fmt.Sprintf("import.meta.glob(%q) in %s reaches outside the repository", aff.Glob, relImp)
 			continue
 		}
 		gd := cache.GlobDep{
@@ -132,7 +136,7 @@ func appendRecordGlobs(out []cache.GlobDep, seen map[string]struct{}, req append
 		seen[key] = struct{}{}
 		out = append(out, gd)
 	}
-	return out
+	return out, outside
 }
 
 func normalizeNegatedGlobs(repoRoot string, negated []string) []string {

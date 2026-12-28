@@ -15,7 +15,7 @@ import (
 	"github.com/chsotelo/testcache/internal/runlog"
 )
 
-const FormatVersion = "tc/v14"
+const FormatVersion = "tc/v15"
 
 type storeSubdir string
 
@@ -26,6 +26,7 @@ const (
 	subdirRuntime   storeSubdir = "runtime"
 	subdirDiscovery storeSubdir = "discovery"
 	subdirMeta      storeSubdir = "meta"
+	subdirLoads     storeSubdir = "loads"
 )
 
 type storeFileExt string
@@ -68,8 +69,14 @@ type Entry struct {
 	TestFile      string `json:"testFile"`
 	Passed        bool   `json:"passed"`
 	DurationMs    int64  `json:"durationMs"`
-	// WallShareMs is this file's part of the wall-clock time of the run that stored it.
-	WallShareMs  int64     `json:"wallShareMs,omitempty"`
+	// WallShareMs is this file's part of the wall-clock time of the run that stored it. Only
+	// entries without WorkerMs have it.
+	WallShareMs int64 `json:"wallShareMs,omitempty"`
+	// WorkerMs is the time a worker spent on this file, StartupMs what the storing run took
+	// besides its files, and Workers the maxWorkers of its config (0: not known).
+	WorkerMs     int64     `json:"workerMs,omitempty"`
+	StartupMs    int64     `json:"startupMs,omitempty"`
+	Workers      int       `json:"workers,omitempty"`
 	TestsPassed  int       `json:"testsPassed"`
 	TestsFailed  int       `json:"testsFailed"`
 	TestsSkipped int       `json:"testsSkipped"`
@@ -203,6 +210,15 @@ func (s *Store) DeleteEntry(fullKey string) error {
 	return nil
 }
 
+// DeleteDeps removes the dependency record of baseKey, so its next lookup is a miss.
+func (s *Store) DeleteDeps(baseKey string) error {
+	err := os.Remove(s.depsPath(baseKey))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("delete deps %s: %w", baseKey, err)
+	}
+	return nil
+}
+
 // TouchHit updates the last-used mtime on an entry and its dep record without rewriting contents.
 func (s *Store) TouchHit(baseKey, fullKey string) {
 	now := time.Now()
@@ -280,7 +296,7 @@ func (s *Store) Summary() (Stats, int, int64, error) {
 	}
 	count, entryBytes := sumDirFiles(filepath.Join(s.RepoDir, string(subdirEntries)))
 	totalBytes := entryBytes
-	for _, sub := range []storeSubdir{subdirDeps, subdirDiscovery, subdirMeta} {
+	for _, sub := range []storeSubdir{subdirDeps, subdirDiscovery, subdirMeta, subdirLoads} {
 		_, b := sumDirFiles(filepath.Join(s.RepoDir, string(sub)))
 		totalBytes += b
 	}

@@ -319,20 +319,6 @@ func ComputeBaseKey(in BaseKeyInputs) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-// ComputeFullKey combines baseKey with the sorted list of executed dependency hashes.
-func ComputeFullKey(baseKey string, deps []cache.DepHash) string {
-	return ComputeFullKeyWithEnv(baseKey, deps, nil)
-}
-
-// ComputeFullKeyWithEnv combines baseKey, dependency hashes, and runtime-observed env vars.
-func ComputeFullKeyWithEnv(baseKey string, deps []cache.DepHash, envs []EnvPair) string {
-	return ComputeFullKeyWithInputs(FullKeyInputs{
-		BaseKey: baseKey,
-		Deps:    deps,
-		Envs:    envs,
-	})
-}
-
 // LookupEnvPairs reads the current process environment values for keys, sorted by key.
 func LookupEnvPairs(keys []string) []EnvPair {
 	if len(keys) == 0 {

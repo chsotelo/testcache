@@ -37,6 +37,9 @@ func collectProjectFiles(req projectFilesRequest) ([]cache.DepHash, error) {
 	}
 	collectEnvFiles(found, req.proj.ProjectRoot)
 	if req.inputs != nil {
+		if req.inputs.Root != "" {
+			collectRootFiles(found, joinRepoPath(req.proj.RepoRoot, req.inputs.Root), req.proj.RepoRoot)
+		}
 		if req.inputs.EnvDir != "" {
 			collectEnvFiles(found, joinRepoPath(req.proj.RepoRoot, req.inputs.EnvDir))
 		}

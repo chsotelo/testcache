@@ -55,7 +55,7 @@ func finishRunLog(fin runFinish) {
 		return
 	}
 	if runlog.ShouldAlert(rec) {
-		startAlert(alertStart{rec: rec, line: line, workDir: fin.inv.workDir, log: runLog})
+		startAlert(alertStart{line: line, log: runLog})
 	}
 }
 
@@ -83,26 +83,30 @@ func completeRecord(fin runFinish) runlog.Record {
 
 // alertStart is what launching the alert command needs.
 type alertStart struct {
-	rec     runlog.Record
-	line    []byte
-	workDir string
-	log     runlog.Log
+	line []byte
+	log  runlog.Log
+}
+
+// userAlertCommand is the alertCommand of the user config, the only one there is: loading no
+// repository reads no repository file.
+func userAlertCommand() (string, error) {
+	cfg, _, err := config.Load("", "")
+	return cfg.AlertCommand, err
 }
 
 // startAlert launches the configured alertCommand in a detached helper process and returns
 // at once: the helper enforces the timeout and records a failure for the next run to print.
 func startAlert(req alertStart) {
-	cfg, _, err := config.Load(req.rec.RepoRoot, resolveAbsPath(req.workDir))
-	if err != nil || cfg.AlertCommand == "" {
+	if command, err := userAlertCommand(); err != nil || command == "" {
 		return
 	}
-	if err := launchAlertHelper(req, cfg.AlertCommand); err != nil {
+	if err := launchAlertHelper(req); err != nil {
 		req.log.SaveAlertFailure(fmt.Errorf("alertCommand could not start: %w", err))
 	}
 }
 
 // launchAlertHelper starts the detached helper with the log line on its standard input.
-func launchAlertHelper(req alertStart, command string) error {
+func launchAlertHelper(req alertStart) error {
 	self, err := os.Executable()
 	if err != nil {
 		return err
@@ -112,7 +116,7 @@ func launchAlertHelper(req alertStart, command string) error {
 		return err
 	}
 	defer func() { _ = payload.Close() }() // the helper holds its own descriptor
-	helper := exec.Command(self, string(cmdAlertExec), command)
+	helper := exec.Command(self, string(cmdAlertExec))
 	helper.Stdin = payload
 	helper.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := helper.Start(); err != nil {
@@ -124,11 +128,19 @@ func launchAlertHelper(req alertStart, command string) error {
 // maxAlertLineBytes bounds what the helper reads; a log line is at most 32 KiB.
 const maxAlertLineBytes = 64 << 10
 
-// runAlertExec is the detached helper behind startAlert: `tc alert-exec <command>`, with the
-// log line on stdin.
+// runAlertExec is the detached helper behind startAlert: `tc alert-exec`, with the log line on
+// stdin. It takes no command, so permission to run tc is not permission to run any shell
+// command: it reads the user's alertCommand itself.
 func runAlertExec(args []string) int {
-	if len(args) != 1 {
+	if len(args) != 0 {
 		return exitCodeUsage
+	}
+	command, err := userAlertCommand()
+	if err != nil {
+		return exitCodeFailure
+	}
+	if command == "" {
+		return 0
 	}
 	line, err := io.ReadAll(io.LimitReader(os.Stdin, maxAlertLineBytes))
 	if err != nil {
@@ -138,7 +150,7 @@ func runAlertExec(args []string) int {
 	if err != nil {
 		return exitCodeFailure
 	}
-	req := runlog.AlertRequest{Command: args[0], Line: line, Timeout: runlog.AlertTimeout}
+	req := runlog.AlertRequest{Command: command, Line: line, Timeout: runlog.AlertTimeout}
 	if err := runlog.OpenLog(baseDir).ExecuteAlert(req); err != nil {
 		return exitCodeFailure
 	}

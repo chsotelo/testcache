@@ -1,7 +1,8 @@
 #!/bin/sh
 # Downloads a prebuilt testcache release, checks its SHA-256 and runs its installer.
 #   curl -fsSL https://raw.githubusercontent.com/chsotelo/testcache/main/scripts/get.sh | sh
-#   curl -fsSL .../get.sh | sh -s -- --no-integrations     # install tc, change nothing else
+#   curl -fsSL .../get.sh | sh -s -- --global              # also activate tc machine-wide
+# Arguments go to scripts/install.sh.
 # Environment: TESTCACHE_VERSION=v1.2.3 picks a release (default: the latest),
 # PREFIX changes the install prefix (default: ~/.local).
 set -eu

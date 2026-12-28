@@ -250,8 +250,20 @@ func TestVitestBailDoesNotStoreCutShortFiles(t *testing.T) {
 	}
 }
 
-// Vite names a module by its real path, so only git's list of symlinks shows the link.
-func TestVitestRetargetedTrackedSymlinkImport(t *testing.T) {
+// Vite names a module by its real path, so only git's list of symlinks, or the walk of the
+// project when git does not track it, shows the link.
+func TestVitestRetargetedSymlinkImport(t *testing.T) {
+	for name, gitArgs := range map[string][][]string{
+		"tracked":   {{"init", "-q"}, {"add", "src", "tests"}},
+		"untracked": {{"init", "-q"}},
+		"no git":    nil,
+	} {
+		t.Run(name, func(t *testing.T) { checkRetargetedImport(t, gitArgs) })
+	}
+}
+
+func checkRetargetedImport(t *testing.T, gitArgs [][]string) {
+	t.Helper()
 	projDir := setupFullFixtureCopy(t)
 	writeProjectFile(t, projDir, "src/v1/mod.ts", "export const value = 'one';\n")
 	writeProjectFile(t, projDir, "src/v2/mod.ts", "export const value = 'two';\n")
@@ -259,7 +271,7 @@ func TestVitestRetargetedTrackedSymlinkImport(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeProjectFile(t, projDir, "tests/hole-link.test.ts", "import { expect, it } from 'vitest';\nimport { value } from '../src/cur/mod';\nit('t', () => expect(value).toBe('one'));\n")
-	for _, args := range [][]string{{"init", "-q"}, {"add", "src", "tests"}} {
+	for _, args := range gitArgs {
 		cmd := exec.Command("git", append([]string{"-C", projDir}, args...)...)
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("git %v: %v\n%s", args, err, out)

@@ -157,10 +157,10 @@ func (e *runEnv) saveScope(fingerprint string, s *discoveryScope) {
 
 // queryScope loads the Vitest config the way a run does and asks it where it looks for tests.
 func queryScope(ctx context.Context, env *runEnv, parsed ParsedArgs) (*discoveryScope, error) {
-	script, err := materializeAsset(env.store.RuntimeDir(), "assets/"+scopeScript, scopeScript)
-	if err != nil {
+	if _, err := materializeAssets(env.store.RuntimeDir()); err != nil {
 		return nil, err
 	}
+	script := filepath.Join(env.store.RuntimeDir(), scopeScript)
 	nodeEntry := filepath.Join(env.proj.VitestPkgDir, "dist", "node.js")
 	input, err := json.Marshal(map[string]string{
 		"nodeEntry": nodeEntry, "root": env.proj.ProjectRoot, "mode": parsed.Mode,
@@ -187,7 +187,7 @@ func queryScope(ctx context.Context, env *runEnv, parsed ParsedArgs) (*discovery
 // flagValue reads the value of one long option out of the forwarded words.
 func flagValue(flags []string, name string) string {
 	val := ""
-	for i := 0; i < len(flags); i++ {
+	for i := range flags {
 		spelled, v, hasEq := strings.Cut(flags[i], "=")
 		if !strings.HasPrefix(spelled, "--") || camelCaseOption(spelled[2:]) != name {
 			continue

@@ -62,7 +62,7 @@ const (
 type EventCode string
 
 // The event codes tc itself emits. The scripts tc loads into Vitest add their own codes,
-// listed in README.md.
+// listed in docs/run-log.md.
 const (
 	EventPhaseTiming         EventCode = "phase_timing"
 	EventNormalizeFallback   EventCode = "normalize_fallback"

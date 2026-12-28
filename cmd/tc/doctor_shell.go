@@ -29,7 +29,10 @@ func checkScriptShell(scene doctorScene) doctorCheck {
 	const name = "script shell"
 	shells := readConfiguredShells(scene)
 	if len(shells) == 0 {
-		return doctorCheck{doctorWarn, name, notActiveInShell}
+		if readActivation(scene.getenv).block {
+			return doctorCheck{doctorWarn, name, notActiveInShell}
+		}
+		return doctorCheck{doctorOK, name, notActivated}
 	}
 	var inactive, active []string
 	for _, s := range shells {
@@ -82,10 +85,10 @@ func readNpmrcShell(getenv func(string) string) string {
 		return ""
 	}
 	shell := ""
-	for _, line := range strings.Split(string(data), "\n") {
+	for line := range strings.SplitSeq(string(data), "\n") {
 		key, value, found := strings.Cut(line, "=")
 		if found && strings.TrimSpace(key) == npmrcShellKey {
-			shell = strings.Trim(strings.TrimSpace(value), `"'`)
+			shell = unquoteNpmrc(strings.TrimSpace(value))
 		}
 	}
 	// npm expands ${NAME} and a leading ~/ in the values of a config file.

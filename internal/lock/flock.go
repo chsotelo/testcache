@@ -13,6 +13,8 @@ import (
 const (
 	lockDirPerm  = 0o700
 	lockFilePerm = 0o600
+	// slotPoll is how often a waiter for one of several locks looks again.
+	slotPoll = 25 * time.Millisecond
 )
 
 // Guard represents an exclusive advisory file lock.
@@ -101,15 +103,20 @@ func AcquireSlot(dir, prefix string, maxSlots int, onWait func()) (*Guard, error
 	if maxSlots <= 1 {
 		return Acquire(filepath.Join(dir, prefix+"-0.lock"), onWait)
 	}
-	if err := os.MkdirAll(dir, lockDirPerm); err != nil {
-		return nil, fmt.Errorf("create semaphore dir: %w", err)
+	paths := make([]string, maxSlots)
+	for i := range paths {
+		paths[i] = filepath.Join(dir, fmt.Sprintf("%s-%d.lock", prefix, i))
 	}
+	return AcquireFirst(paths, onWait)
+}
 
-	notified := false
+// AcquireFirst acquires whichever of paths is free first, an earlier one before a later one.
+// It polls, so it never waits on one lock while another is free. onWait is called once before
+// the first wait.
+func AcquireFirst(paths []string, onWait func()) (*Guard, error) {
 	for {
-		for i := 0; i < maxSlots; i++ {
-			p := filepath.Join(dir, fmt.Sprintf("%s-%d.lock", prefix, i))
-			g, ok, err := tryAcquire(p)
+		for _, p := range paths {
+			g, ok, err := TryAcquire(p)
 			if err != nil {
 				return nil, err
 			}
@@ -117,11 +124,11 @@ func AcquireSlot(dir, prefix string, maxSlots int, onWait func()) (*Guard, error
 				return g, nil
 			}
 		}
-		if !notified && onWait != nil {
-			notified = true
+		if onWait != nil {
 			onWait()
+			onWait = nil
 		}
-		time.Sleep(25 * time.Millisecond)
+		time.Sleep(slotPoll)
 	}
 }
 

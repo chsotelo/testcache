@@ -2,6 +2,7 @@
 // network connections. The caller decides what to do with each:
 //   refuse(reason)                 a process or thread was started
 //   network(target, host, hasPort) a connection was opened or a name was looked up
+// atCall judges a connection where connect is called, not where the handle makes it.
 const { createRequire, syncBuiltinESMExports } = require('node:module');
 const path = require('node:path');
 const { mirrorFunction, hookFunction, toPathString, NODE_MODULES } = require('./hooks-common.cjs');
@@ -10,7 +11,7 @@ const req = createRequire(__filename);
 const realpathSync = req('node:fs').realpathSync.bind(req('node:fs'));
 const nodeModulesSegment = NODE_MODULES;
 // Depth of hooked calls in progress: a hooked function calling another one is one event.
-const depth = { cp: 0, net: 0 };
+const depth = { cp: 0 };
 
 function formatProcessTarget(rawArg) {
   const p = toPathString(rawArg);
@@ -256,29 +257,16 @@ function installNativeConnectHooks(record) {
 }
 
 
-function installSocketHooks(record) {
+function installSocketHooks(record, atCall) {
   const cjsNet = req('node:net');
-  const nativeConnects = installNativeConnectHooks(record);
+  const nativeConnects = !atCall && installNativeConnectHooks(record);
   const origConnect = cjsNet.Socket?.prototype?.connect;
   if (typeof origConnect === 'function') {
-    const recordConnect = (args) => {
+    hookFunction(cjsNet.Socket.prototype, 'connect', (args) => {
       if (nativeConnects) return;
       const info = extractNetConnectTarget(args);
       record(info.target, info.host, info.hasPort);
-    };
-    cjsNet.Socket.prototype.connect = mirrorFunction(
-      function tcNetConnectHook(...args) {
-        recordConnect(args);
-        depth.net++;
-        try {
-          return origConnect.apply(this, args);
-        } finally {
-          depth.net--;
-        }
-      },
-      origConnect,
-      recordConnect,
-    );
+    });
   }
   const cjsDgram = req('node:dgram');
   for (const [name, extract] of [
@@ -295,7 +283,8 @@ function installSocketHooks(record) {
 const isDnsQuery = (name) => name === 'lookup' || name === 'lookupService' || name === 'reverse' || name.startsWith('resolve');
 
 // Every way to ask the DNS: the functions of node:dns, their promise forms and both Resolver
-// classes, which never go through lookup.
+// classes, which never go through lookup. The lookup net makes while connecting counts too: a
+// name that does not resolve never reaches the TCP handle.
 function installDnsHooks(record) {
   const cjsDns = req('node:dns');
   const cjsDnsPromises = req('node:dns/promises');
@@ -310,7 +299,7 @@ function installDnsHooks(record) {
     if (!holder) continue;
     for (const name of Object.getOwnPropertyNames(holder).filter(isDnsQuery)) {
       hookFunction(holder, name, (args) => {
-        if (depth.net === 0 && args[0]) {
+        if (args[0]) {
           const host = String(args[0]);
           record(host, host, false);
         }
@@ -319,8 +308,8 @@ function installDnsHooks(record) {
   }
 }
 
-function installNetworkHooks({ network }) {
-  installSocketHooks(network);
+function installNetworkHooks({ network, atCall }) {
+  installSocketHooks(network, atCall);
   installDnsHooks(network);
   syncBuiltinESMExports();
 }

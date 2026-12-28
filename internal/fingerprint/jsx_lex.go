@@ -11,6 +11,7 @@ func (l *jsLexer) stepMaybeJSX() bool {
 		l.fail("ambiguous jsx tag")
 		return true
 	case jsxFragment:
+		l.noteJSX()
 		l.trivia.emit(&l.out, l.src[l.pos:l.pos+2], false)
 		l.stack = append(l.stack, lexFrame{kind: frameJSXElem, returnMode: l.mode})
 		l.mode = modeJSXChildren
@@ -24,6 +25,7 @@ func (l *jsLexer) stepMaybeJSX() bool {
 }
 
 func (l *jsLexer) enterJSXOpenTag(res jsxStartResult) bool {
+	l.noteJSX()
 	l.trivia.emit(&l.out, l.src[l.pos:res.afterName], false)
 	l.pos = res.afterName
 	if res.typeArgsEnd > res.typeArgsStart {
@@ -250,6 +252,7 @@ func (l *jsLexer) enterNestedJSX() {
 	res := tryParseJSXStart(l.src, l.pos)
 	switch res.kind {
 	case jsxFragment:
+		l.noteJSX()
 		l.trivia.emit(&l.out, l.src[l.pos:l.pos+2], false)
 		l.stack = append(l.stack, lexFrame{kind: frameJSXElem, returnMode: l.mode})
 		l.mode = modeJSXChildren

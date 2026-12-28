@@ -26,9 +26,11 @@ func TestResolveRepoIdentity(t *testing.T) {
 	worktreeGit := filepath.Join(gitDir, "worktrees", "feature")
 	mustWrite(t, filepath.Join(worktreeGit, "commondir"), "../..\n")
 	linked := filepath.Join(root, "linked")
+	mustWrite(t, filepath.Join(worktreeGit, "gitdir"), filepath.Join(linked, ".git")+"\n")
 	mustWrite(t, filepath.Join(linked, ".git"), "gitdir: "+worktreeGit+"\n")
 	submodule := filepath.Join(main, "sub")
 	mustWrite(t, filepath.Join(gitDir, "modules", "sub", "HEAD"), "ref: refs/heads/main\n")
+	mustWrite(t, filepath.Join(gitDir, "modules", "sub", "config"), "[core]\n\tworktree = ../../../sub\n")
 	mustWrite(t, filepath.Join(submodule, ".git"), "gitdir: ../.git/modules/sub\n")
 	plain := filepath.Join(root, "plain")
 	mustWrite(t, filepath.Join(plain, "package.json"), "{}")
@@ -77,7 +79,7 @@ func TestDepVariantsAreKeptNewestFirstAndBounded(t *testing.T) {
 	if len(variants) != 2 || variants[0].Deps[0] != "one" || variants[1].Deps[0] != "two" {
 		t.Fatalf("want [one two] without duplicates, got %+v", variants)
 	}
-	for i := 0; i < maxOlderDepVariants+5; i++ {
+	for i := range maxOlderDepVariants + 5 {
 		save(string(rune('a' + i)))
 	}
 	rec, _ = store.LoadDeps(baseKey)

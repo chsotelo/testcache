@@ -42,14 +42,20 @@ type Config struct {
 	Exclude           []string `json:"exclude"`
 	Env               []string `json:"env"`
 	MaxConcurrentRuns int      `json:"maxConcurrentRuns"`
+	// MaxConcurrentRunsSet tells a number a config file chose from the default.
+	MaxConcurrentRunsSet bool `json:"-"`
 	// MaxWorkers caps the Vitest workers of a run. Zero leaves the number to Vitest and to the
 	// project's own config, so a run that misses the cache uses what plain Vitest would.
-	MaxWorkers     int     `json:"maxWorkers"`
-	MaxCacheBytes  int64   `json:"maxCacheBytes"`
-	MaxAgeDays     int     `json:"maxAgeDays"`
+	MaxWorkers    int   `json:"maxWorkers"`
+	MaxCacheBytes int64 `json:"maxCacheBytes"`
+	MaxAgeDays    int   `json:"maxAgeDays"`
+	// UserMaxAgeDays is maxAgeDays as the user config (or the default) has it. It alone decides
+	// when the caches of other repositories are deleted.
+	UserMaxAgeDays int     `json:"-"`
 	NormalizeHash  bool    `json:"normalizeHash"`
 	RevalidateRate float64 `json:"revalidateRate"`
-	// AlertCommand runs through /bin/sh -c with the run-log line on stdin when a run has anomalies.
+	// AlertCommand runs through /bin/sh -c with the run-log line on stdin when a run has
+	// anomalies. Only the user config sets it.
 	AlertCommand string `json:"alertCommand"`
 	// TrackJSON lists JSON files a test depends on key by key instead of as a whole, as written
 	// in the config files. TrackJSONFiles is what those patterns match on disk, absolute.
@@ -100,6 +106,7 @@ func Load(repoRoot, projectRoot string) (Config, string, error) {
 		MaxConcurrentRuns: DefaultMaxConcurrentRuns,
 		MaxCacheBytes:     DefaultMaxCacheBytes,
 		MaxAgeDays:        DefaultMaxAgeDays,
+		UserMaxAgeDays:    DefaultMaxAgeDays,
 		NormalizeHash:     DefaultNormalizeHash,
 		RevalidateRate:    DefaultRevalidateRate,
 	}
@@ -109,6 +116,7 @@ func Load(repoRoot, projectRoot string) (Config, string, error) {
 		paths = append(paths, filepath.Join(userDir, string(userConfigFile)))
 		paths = append(paths, filepath.Join(userDir, string(defaultConfigFile)))
 	}
+	userFiles := len(paths)
 	if repoRoot != "" {
 		paths = append(paths, filepath.Join(repoRoot, string(defaultConfigFile)))
 	}
@@ -116,21 +124,38 @@ func Load(repoRoot, projectRoot string) (Config, string, error) {
 		paths = append(paths, filepath.Join(projectRoot, string(defaultConfigFile)))
 	}
 
-	for _, p := range paths {
+	root := repoRoot
+	if root == "" {
+		root = projectRoot
+	}
+	for i, p := range paths {
+		fromUser := i < userFiles
 		loaded, err := readConfigFile(p)
 		if err != nil {
 			return Config{}, "", err
 		}
 		if loaded != nil {
+			if !fromUser {
+				dropUserOnlySettings(p, loaded)
+			}
 			cfg = mergeConfigs(cfg, *loaded)
+			if fromUser {
+				cfg.UserMaxAgeDays = cfg.MaxAgeDays
+			}
 			cfg.Warnings = append(cfg.Warnings, loaded.warnings...)
 			if err := validateGlobs(loaded.Exclude); err != nil {
 				return Config{}, "", fmt.Errorf("parse config %s: exclude %w", p, err)
 			}
-			files, err := expandTrackJSON(filepath.Dir(p), loaded.TrackJSON)
+			var files, ignored []string
+			if fromUser {
+				files, err = expandTrackJSON(filepath.Dir(p), loaded.TrackJSON)
+			} else {
+				files, ignored, err = repoTrackJSON(p, root, loaded.TrackJSON)
+			}
 			if err != nil {
 				return Config{}, "", fmt.Errorf("parse config %s: %w", p, err)
 			}
+			cfg.Warnings = append(cfg.Warnings, ignored...)
 			cfg.TrackJSONFiles = append(cfg.TrackJSONFiles, files...)
 		}
 	}
@@ -204,6 +229,7 @@ func mergeConfigs(base Config, over rawConfig) Config {
 	out.TrackJSON = append(append([]string(nil), base.TrackJSON...), over.TrackJSON...)
 	if over.MaxConcurrentRuns > 0 {
 		out.MaxConcurrentRuns = over.MaxConcurrentRuns
+		out.MaxConcurrentRunsSet = true
 	}
 	if over.MaxWorkers > 0 {
 		out.MaxWorkers = over.MaxWorkers

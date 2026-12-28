@@ -62,7 +62,7 @@ func readPrivate(path string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if info.Mode().Perm()&othersPerm != 0 {
+	if info.Mode().IsRegular() && info.Mode().Perm()&othersPerm != 0 {
 		// Best effort: the private parent directory protects the file either way.
 		_ = f.Chmod(filePerm)
 	}

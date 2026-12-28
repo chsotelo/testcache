@@ -73,7 +73,7 @@ func TestRealPathsNormalizeDeps(t *testing.T) {
 	}
 	want := []string{"src/a.ts", "src/b.ts"}
 	// Twice: the second call answers from what the first one resolved.
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		if got := paths.normalizeDeps(deps); !reflect.DeepEqual(got, want) {
 			t.Fatalf("call %d: normalizeDeps = %v, want %v", i+1, got, want)
 		}

@@ -2,6 +2,7 @@
 const path = require('node:path');
 const { fileURLToPath } = require('node:url');
 const { promisify } = require('node:util');
+const adapter = require('./vitest-worker.cjs');
 
 function toPathString(rawArg) {
   if (typeof rawArg === 'string') {
@@ -31,6 +32,30 @@ function toPathString(rawArg) {
 }
 
 
+// The path of a module id, without its query and hash.
+function stripQueryAndHash(raw) {
+  const id = raw || '';
+  const at = id.search(/[?#]/);
+  return at === -1 ? id : id.slice(0, at);
+}
+
+// resolveWithMissingAncestor is where absPath leads when its last parts do not exist: the
+// symlinks of the nearest directory that does are still followed.
+function resolveWithMissingAncestor(absPath, realpath) {
+  const tail = [];
+  let cur = absPath;
+  for (;;) {
+    try {
+      return path.join(realpath(cur), ...tail);
+    } catch {
+      const parent = path.dirname(cur);
+      if (parent === cur) return absPath;
+      tail.unshift(path.basename(cur));
+      cur = parent;
+    }
+  }
+}
+
 // callSites reads the raw call sites, a few frames deep. Asking for `.stack` as text made
 // Vitest format the whole trace through its source maps on every first read of a path, which
 // cost more than everything else these hooks do.
@@ -55,7 +80,6 @@ const OWN_DIR = __dirname + path.sep;
 // Stands for a module Vite's runner evaluated from a string, whose frames carry no file name.
 // The runner inlines project code; installed packages are loaded by Node under their path.
 const INLINED_MODULE = path.join(path.sep, 'tc-inlined-module');
-const MODULE_RUNNER = /\brunInlinedModule\b|[\\/]vite-node[\\/]/;
 
 // callerFiles returns the files on the stack, nearest first, without Node's and tc's own.
 function callerFiles(depth) {
@@ -63,7 +87,7 @@ function callerFiles(depth) {
   for (const site of callSites(depth)) {
     // Code a module runner evaluates has no file name, only the source URL it declares.
     let file = site.getFileName() || site.getScriptNameOrSourceURL?.() || '';
-    if (!file && site.isEval?.() && MODULE_RUNNER.test(site.getEvalOrigin?.() || '')) file = INLINED_MODULE;
+    if (!file && site.isEval?.() && adapter.MODULE_RUNNER.test(site.getEvalOrigin?.() || '')) file = INLINED_MODULE;
     if (file.startsWith('file://')) file = toPathString(file) || '';
     if (!file || file.startsWith('node:') || file.startsWith(OWN_DIR) || !path.isAbsolute(file)) continue;
     out.push(file);
@@ -74,10 +98,9 @@ function callerFiles(depth) {
 const NODE_MODULES = `${path.sep}node_modules${path.sep}`;
 
 // isProjectCodeFile reports whether a stack frame belongs to the project and not to an
-// installed package. Vite runs the config from a bundled copy, which it may put under
-// node_modules.
+// installed package.
 function isProjectCodeFile(file) {
-  return !file.includes(NODE_MODULES) || file.includes(`${path.sep}.vite-temp${path.sep}`) || file.includes('.timestamp-');
+  return !file.includes(NODE_MODULES) || adapter.isBundledConfig(file);
 }
 
 // mirrorFunction makes a hook indistinguishable from the function it replaces: same name,
@@ -146,4 +169,4 @@ function existedBeforeRun(file) {
   }
 }
 
-module.exports = { existedBeforeRun, toPathString, callSites, callerFiles, isProjectCodeFile, mirrorFunction, hookFunction, NODE_MODULES };
+module.exports = { stripQueryAndHash, resolveWithMissingAncestor, existedBeforeRun, toPathString, callSites, callerFiles, isProjectCodeFile, mirrorFunction, hookFunction, NODE_MODULES };

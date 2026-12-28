@@ -1,0 +1,96 @@
+name: ci
+
+# Every pull request and push to main. The release workflow calls it too, so nothing is
+# published from a commit that does not pass.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  # One group per run when called by the release: a push to main must not cancel it.
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          check-latest: true
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - name: gofmt
+        run: test -z "$(gofmt -l cmd internal | tee /dev/stderr)"
+      - run: go vet ./...
+      - uses: golangci/golangci-lint-action@7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6 # v10.0.0
+        with:
+          version: v2.15.0
+      - name: Known vulnerabilities
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+      - name: Shell scripts
+        run: shellcheck -x --severity=warning scripts/*.sh
+      # tc runs its own JavaScript tests, with the cache of earlier runs. tc verify then runs
+      # them all again without the cache: a cached pass that no longer holds fails the job.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/testcache
+          key: testcache-${{ runner.os }}-${{ github.sha }}-${{ github.run_attempt }}
+          restore-keys: testcache-${{ runner.os }}-
+      - name: JavaScript unit tests, through tc
+        working-directory: internal/runner/vitest/assets
+        run: |
+          npm ci
+          go build -o "$RUNNER_TEMP/tc" "$GITHUB_WORKSPACE/cmd/tc"
+          "$RUNNER_TEMP/tc" vitest run
+          "$RUNNER_TEMP/tc" verify
+          "$RUNNER_TEMP/tc" report --markdown >> "$GITHUB_STEP_SUMMARY"
+      - name: Race detector (packages that do not start Vitest)
+        run: go list ./... | grep -v -e /runner/vitest -e /cmd/tc | xargs go test -race
+
+  suite:
+    name: vitest ${{ matrix.fixture.major }}, node ${{ matrix.node }}, ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        node: [24]
+        fixture:
+          - { major: 3, dir: fixture-vitest3 }
+          - { major: 4, dir: fixture-vitest }
+          - { major: 5, dir: fixture-vitest5 }
+        include:
+          - { os: ubuntu-latest, node: 22, fixture: { major: 4, dir: fixture-vitest } }
+          - { os: macos-latest, node: 24, fixture: { major: 4, dir: fixture-vitest } }
+          - { os: macos-latest, node: 22, fixture: { major: 3, dir: fixture-vitest3 } }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          check-latest: true
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node }}
+      # Some tests compare the majors, so every fixture is installed.
+      - name: Install the fixtures
+        run: |
+          for dir in fixture-vitest3 fixture-vitest fixture-vitest5; do
+            (cd "testdata/$dir" && npm ci)
+          done
+      - name: Go tests
+        env:
+          TC_TEST_FIXTURE: ${{ matrix.fixture.dir }}
+          TC_DIFF_SEEDS: 8
+        run: go test -timeout 40m ./...

@@ -1,31 +1,19 @@
 package vitest
 
 import (
-	"bytes"
 	"context"
-	"embed"
 	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"time"
 
-	"github.com/chsotelo/testcache/internal/cache"
-	"github.com/chsotelo/testcache/internal/lock"
 	"github.com/chsotelo/testcache/internal/runlog"
 	"github.com/chsotelo/testcache/internal/runner"
 )
-
-//go:embed assets/wrapper.config.mjs assets/coverage-setup.mjs assets/tc-reporter.mjs assets/worker-hooks.cjs assets/discovery-scope.mjs
-var embeddedAssets embed.FS
-
-type runtimeFiles struct {
-	wrapperConfig string
-	coverageSetup string
-	reporter      string
-}
 
 type missedRunRequest struct {
 	env    *runEnv
@@ -102,6 +90,9 @@ func (r *Runner) executeMissed(ctx context.Context, req missedRunRequest) (misse
 		req.env.log.With(runlog.ComponentPersist).Warn(runlog.EventPersistFailed, "failed to save cache entries", runlog.AttrError, err)
 		req.env.trace.AddAnomaly(runlog.AnomalyInternalError, fmt.Sprintf("failed to save cache entries: %v", err))
 	}
+	if proc.exitCode != 0 {
+		dropUnconfirmed(req.env, slices.Concat(req.misses, req.held), proc.reportPath)
+	}
 	req.env.trace.AddPhase(runlog.PhasePersist, time.Since(persistStart))
 	req.env.logPhase(runlog.PhasePersist, time.Since(persistStart), fmt.Sprintf("%d saved, %d misses", saved, len(req.misses)))
 	return res, nil
@@ -113,7 +104,7 @@ func runVitestProcess(ctx context.Context, req missedRunRequest) (vitestProcessR
 		return vitestProcessResult{exitCode: 1}, notStarted(err)
 	}
 	slotStart := time.Now()
-	semGuard, err := lock.AcquireSlot(req.env.store.LocksDir(), string(pkgVitest)+"-"+req.env.store.CheckoutID, req.env.cfg.MaxConcurrentRuns, func() {
+	semGuard, err := req.env.acquireRunSlot(req.parsed, req.toRun, func() {
 		req.env.log.With(runlog.ComponentLock).Notice(runlog.EventQueued, "queued (another vitest run is active for this repo)")
 	})
 	if err != nil {
@@ -183,7 +174,7 @@ func buildVitestCmd(req vitestCmdRequest) *exec.Cmd {
 	// Without a cap in testcache.json the worker count is left to Vitest and the project's own
 	// config: a run that misses the cache must not be slower than plain Vitest.
 	if limit := req.env.cfg.MaxWorkers; limit > 0 && !req.parsed.HasMaxWorkers {
-		args = append(args, "--maxWorkers="+strconv.Itoa(maxInt(minInt(len(req.toRun), limit), 1)))
+		args = append(args, "--maxWorkers="+strconv.Itoa(max(min(len(req.toRun), limit), 1)))
 	}
 	if req.parsed.HasReporter {
 		args = append(args, "--reporter="+req.rt.reporter)
@@ -229,55 +220,6 @@ func buildVitestCmd(req vitestCmdRequest) *exec.Cmd {
 	return cmd
 }
 
-func materializeAssets(runtimeDir string) (runtimeFiles, error) {
-	if err := os.MkdirAll(runtimeDir, 0o700); err != nil {
-		return runtimeFiles{}, fmt.Errorf("create runtime dir: %w", err)
-	}
-	if err := materializeHookAssets(runtimeDir); err != nil {
-		return runtimeFiles{}, err
-	}
-	specs := []struct {
-		embedPath string
-		outName   string
-	}{
-		{"assets/wrapper.config.mjs", "wrapper.config.mjs"},
-		{"assets/coverage-setup.mjs", "coverage-setup.mjs"},
-		{"assets/tc-reporter.mjs", "tc-reporter.mjs"},
-		{"assets/worker-hooks.cjs", "worker-hooks.cjs"},
-	}
-	var out [4]string
-	for i, s := range specs {
-		dst, err := materializeAsset(runtimeDir, s.embedPath, s.outName)
-		if err != nil {
-			return runtimeFiles{}, err
-		}
-		out[i] = dst
-	}
-	return runtimeFiles{
-		wrapperConfig: out[0],
-		coverageSetup: out[1],
-		reporter:      out[2],
-	}, nil
-}
-
-// materializeAsset writes one embedded script into the runtime directory, unless it is there.
-func materializeAsset(runtimeDir, embedPath, outName string) (string, error) {
-	data, err := embeddedAssets.ReadFile(embedPath)
-	if err != nil {
-		return "", fmt.Errorf("read embedded %s: %w", embedPath, err)
-	}
-	if err := os.MkdirAll(runtimeDir, 0o700); err != nil {
-		return "", fmt.Errorf("create runtime dir: %w", err)
-	}
-	dst := filepath.Join(runtimeDir, outName)
-	if existing, err := os.ReadFile(dst); err != nil || !bytes.Equal(existing, data) {
-		if err := cache.WriteFileAtomic(dst, data, 0o600); err != nil {
-			return "", fmt.Errorf("write %s: %w", dst, err)
-		}
-	}
-	return dst, nil
-}
-
 // writeFileList lists the files of a run for the wrapper config. A variable could not: a
 // large suite would not fit in the environment.
 func writeFileList(path string, files []string) error {
@@ -296,11 +238,4 @@ func boolFlag(v bool) string {
 		return "1"
 	}
 	return "0"
-}
-
-func maxInt(a, b int) int {
-	if a > b {
-		return a
-	}
-	return b
 }

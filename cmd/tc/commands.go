@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -21,8 +22,6 @@ type cliFlag string
 const (
 	flagHelp            cliFlag = "--help"
 	flagHelpShort       cliFlag = "-h"
-	flagNoCache         cliFlag = "--no-cache"
-	flagNoRevalidate    cliFlag = "--no-revalidate"
 	flagClear           cliFlag = "--clear"
 	flagAll             cliFlag = "--all"
 	errClearMissingFile string  = "--clear requires a file path"
@@ -41,11 +40,9 @@ func runVitest(args []string, workDir string, stdout, stderr io.Writer) int {
 }
 
 func runExplain(args []string, workDir string, stdout, stderr io.Writer) int {
-	for _, a := range args {
-		if isHelpFlag(a) {
-			fmt.Fprintln(stdout, "Usage: tc explain [vitest args] [files...]")
-			return 0
-		}
+	if slices.ContainsFunc(args, isHelpFlag) {
+		fmt.Fprintln(stdout, "Usage: tc explain [vitest args] [files...]")
+		return 0
 	}
 	r := vitest.New()
 	entries, err := r.Explain(context.Background(), vitest.ExplainOptions{
@@ -71,11 +68,9 @@ func runExplain(args []string, workDir string, stdout, stderr io.Writer) int {
 }
 
 func runVerify(args []string, workDir string, stdout, stderr io.Writer) int {
-	for _, a := range args {
-		if isHelpFlag(a) {
-			fmt.Fprintln(stdout, "Usage: tc verify [vitest args] [files...]")
-			return 0
-		}
+	if slices.ContainsFunc(args, isHelpFlag) {
+		fmt.Fprintln(stdout, "Usage: tc verify [vitest args] [files...]")
+		return 0
 	}
 	return executeLoggedRun(runInvocation{
 		command: cmdVerify, label: programName + " " + string(cmdVerify), mode: runlog.ModeVerify,
@@ -204,10 +199,11 @@ func runGC(args []string, workDir string, stdout, stderr io.Writer) int {
 	}
 	fmt.Fprintf(stdout, "tc: gc removed %d files (%s), %d entries remaining (%s)\n",
 		res.RemovedFiles, formatBytes(res.RemovedBytes), res.RemainingEntries, formatBytes(res.RemainingBytes))
-	maxAge := time.Duration(cfg.MaxAgeDays) * 24 * time.Hour
+	// Other repositories are not this one's to expire: only the user's age counts for them.
+	maxAge := time.Duration(cfg.UserMaxAgeDays) * 24 * time.Hour
 	gcLog := runlog.NewLogger(nil, stderr, config.IsVerbose())
 	if idle := cache.RemoveIdleRepositories(store.BaseDir, store.RepoID, maxAge, time.Now(), gcLog); idle > 0 {
-		fmt.Fprintf(stdout, "tc: removed the caches of %d repositories unused for %d days\n", idle, cfg.MaxAgeDays)
+		fmt.Fprintf(stdout, "tc: removed the caches of %d repositories unused for %d days\n", idle, cfg.UserMaxAgeDays)
 	}
 	return 0
 }

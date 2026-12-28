@@ -1,6 +1,7 @@
 package vitest
 
 import (
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -66,6 +67,71 @@ func TestRelatedSelection(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRelatedRerunTriggers(t *testing.T) {
+	proj := filepath.Join(t.TempDir(), "web")
+	cases := []struct {
+		name     string
+		triggers []string
+		source   string
+		all      bool
+	}{
+		{"unknown triggers", nil, "src/a.ts", true},
+		{"no triggers", []string{}, "src/a.ts", false},
+		{"an unmatched source", []string{"**/*.sql"}, "src/a.ts", false},
+		{"a matched source", []string{"**/*.sql"}, "db/schema.sql", true},
+		{"a source above the project", []string{"**/*.sql"}, "../db/schema.sql", true},
+		{"a trailing globstar matches the file itself", []string{"**/schema.sql/**"}, "db/schema.sql", true},
+		{"an absolute trigger", []string{filepath.ToSlash(filepath.Join(proj, "setup.ts"))}, "setup.ts", true},
+		{"a negation is not translated", []string{"!**/*.md"}, "src/a.ts", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sel := newRelatedSelection(proj, []string{tc.source})
+			sel.applyTriggers(proj, tc.triggers)
+			if sel.all != tc.all {
+				t.Fatalf("all = %v, want %v", sel.all, tc.all)
+			}
+		})
+	}
+}
+
+// A custom forceRerunTriggers makes plain Vitest run every test: tc must select every test too.
+func TestVitestRelatedCustomTriggerMatchesVitest(t *testing.T) {
+	projDir, _ := setupFixtureCopy(t)
+	// The pattern names the dot directory of the copy: "**" does not cross one in picomatch.
+	writeFixtureFile(t, filepath.Join(projDir, "vitest.config.ts"), `import { defineConfig } from 'vitest/config';
+
+export default defineConfig({
+  test: { environment: 'node', forceRerunTriggers: ['**/.tmp-e2e-*/proj/*.trigger'] },
+});
+`)
+	writeFixtureFile(t, filepath.Join(projDir, "schema.trigger"), "x\n")
+	writeFixtureFile(t, filepath.Join(projDir, "notes.txt"), "x\n")
+	plain := func(source string) string {
+		cmd := exec.Command(filepath.Join(projDir, "node_modules", ".bin", "vitest"),
+			"related", "--run", "--passWithNoTests", source)
+		cmd.Dir = projDir
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("plain vitest: %v\n%s", err, out)
+		}
+		return string(out)
+	}
+	for source, both := range map[string]bool{"schema.trigger": true, "notes.txt": false} {
+		out := plain(source)
+		if got := strings.Contains(out, "a.test.ts") && strings.Contains(out, "b.test.ts"); got != both {
+			t.Fatalf("plain vitest related %s ran every test = %v, want %v\n%s", source, got, both, out)
+		}
+	}
+
+	assertVitestSummary(t, projDir, "tc: 2 files, 0 cached, 2 run")
+	related := func(source string) []string {
+		return []string{"related", "--run", "--passWithNoTests", source}
+	}
+	assertVitestSummary(t, projDir, "tc: 2 files, 2 cached, 0 run", related("schema.trigger")...)
+	assertVitestSummary(t, projDir, "tc: 0 files, 0 cached, 0 run", related("notes.txt")...)
 }
 
 func TestVitestRelatedEndToEnd(t *testing.T) {
