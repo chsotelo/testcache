@@ -2,11 +2,9 @@ package vitest
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"path/filepath"
 	"sort"
 	"time"
@@ -132,26 +130,19 @@ type verifyCompareRequest struct {
 }
 
 func compareVerifyReport(req verifyCompareRequest) (VerifyReport, error) {
-	data, err := os.ReadFile(req.reportPath)
+	payload, err := readReport(req.reportPath)
 	if err != nil {
-		return VerifyReport{}, fmt.Errorf("read vitest report: %w", err)
-	}
-	var payload reportPayload
-	if err := json.Unmarshal(data, &payload); err != nil {
-		return VerifyReport{}, fmt.Errorf("parse vitest report: %w", err)
+		return VerifyReport{}, err
 	}
 	req.env.adoptReportedProjects(payload.Projects)
-	byPair := make(map[string]*targetState, len(req.states))
-	for _, st := range req.states {
-		byPair[st.project.name+"\x00"+st.absPath] = st
-	}
+	byPair := statesByPair(req.states)
 	var rep VerifyReport
 	for _, mod := range payload.Modules {
 		rep.CheckedFiles++
 		absMod := resolveRealPath(mod.TestPath)
-		st, ok := byPair[mod.ProjectName+"\x00"+absMod]
+		st, ok := byPair[pairID(mod.ProjectName, absMod)]
 		if !ok {
-			st, ok = byPair["\x00"+absMod]
+			st, ok = byPair[pairID("", absMod)]
 		}
 		if ok && st.hit != nil && st.hit.Passed {
 			if mod.Passed {

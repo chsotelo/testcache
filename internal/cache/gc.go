@@ -62,6 +62,8 @@ func (s *Store) RunGC(opts GCOptions) (GCResult, error) {
 	s.cleanStaleTempFiles(now)
 	s.removeUnusedLocks(now)
 
+	s.pruneFileHashes(opts.MaxAge, now)
+
 	candidates, fixedBytes := s.collectGCCandidates()
 	var survivors []gcCandidate
 	totalBytes := fixedBytes
@@ -204,9 +206,22 @@ func (s *Store) acquireGCLock(blocking bool) (*lock.Guard, bool, error) {
 	return lock.TryAcquire(lockPath)
 }
 
+// pruneFileHashes keeps the digest index from growing with every branch and worktree. A run
+// saving its own copy at the same time may bring entries back until the next pass.
+func (s *Store) pruneFileHashes(maxAge time.Duration, now time.Time) {
+	hashes, err := LoadFileHashCache(filepath.Join(s.RepoDir, fileHashesName))
+	if err != nil {
+		return
+	}
+	hashes.prune(maxAge, now)
+	if err := hashes.Save(); err != nil {
+		s.Log.With(runlog.ComponentGC).Warn(runlog.EventCacheWriteFailed, "could not save the file hash index", "error", err)
+	}
+}
+
 func (s *Store) collectGCCandidates() ([]gcCandidate, int64) {
 	var out []gcCandidate
-	subdirs := []storeSubdir{subdirEntries, subdirDeps, subdirDiscovery, subdirMeta}
+	subdirs := []storeSubdir{subdirEntries, subdirDeps, subdirDiscovery, subdirMeta, subdirLoads}
 	for _, sub := range subdirs {
 		dir := filepath.Join(s.RepoDir, string(sub))
 		items, err := os.ReadDir(dir)
@@ -308,6 +323,7 @@ func (s *Store) cleanStaleTempFiles(now time.Time) {
 		filepath.Join(s.RepoDir, string(subdirDeps)),
 		filepath.Join(s.RepoDir, string(subdirDiscovery)),
 		filepath.Join(s.RepoDir, string(subdirMeta)),
+		filepath.Join(s.RepoDir, string(subdirLoads)),
 		s.RuntimeDir(),
 	}
 	for _, dir := range dirs {

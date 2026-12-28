@@ -3,9 +3,13 @@ package cache
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
+	"maps"
 	"os"
+	"strings"
 	"sync"
 	"time"
 )
@@ -13,6 +17,10 @@ import (
 // statSettle is how old a file's last change must be before its digest is remembered: a
 // second write within the timestamp's resolution would look like the first.
 const statSettle = 2 * time.Second
+
+const secondsPerDay = 24 * 60 * 60
+
+func dayOf(t time.Time) int64 { return t.Unix() / secondsPerDay }
 
 // FileHashEntry records a cached SHA-256 digest with the identity of the file it was read
 // from. A program can restore size and mtime; it cannot set ctime.
@@ -22,6 +30,8 @@ type FileHashEntry struct {
 	CtimeNano int64  `json:"ctimeNano,omitempty"`
 	Inode     uint64 `json:"inode,omitempty"`
 	SHA256    string `json:"sha256"`
+	// UsedDay is the last day the entry answered or was written, for gc.
+	UsedDay int64 `json:"usedDay,omitempty"`
 }
 
 // FileHashCache accelerates repeated SHA-256 hashing of files by (path, size, mtime, ctime,
@@ -95,8 +105,9 @@ func (c *FileHashCache) hashCached(absPath, cacheKey string, computeFn func() (s
 	c.mu.Lock()
 	cached, ok := c.entries[cacheKey]
 	c.mu.Unlock()
-	current.SHA256 = cached.SHA256
+	current.SHA256, current.UsedDay = cached.SHA256, cached.UsedDay
 	if ok && settled && cached == current {
+		c.touch(cacheKey, cached)
 		return cached.SHA256, nil
 	}
 
@@ -106,7 +117,7 @@ func (c *FileHashCache) hashCached(absPath, cacheKey string, computeFn func() (s
 	}
 
 	if settled {
-		current.SHA256 = digest
+		current.SHA256, current.UsedDay = digest, dayOf(time.Now())
 		c.mu.Lock()
 		c.entries[cacheKey] = current
 		c.dirty = true
@@ -124,6 +135,9 @@ func (c *FileHashCache) LookupBlobDigest(blobID string) (string, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	entry, ok := c.entries[blobKeyPrefix+blobID]
+	if ok {
+		c.touchLocked(blobKeyPrefix+blobID, entry)
+	}
 	return entry.SHA256, ok && entry.SHA256 != ""
 }
 
@@ -134,8 +148,47 @@ func (c *FileHashCache) StoreBlobDigest(blobID, digest string) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.entries[blobKeyPrefix+blobID] = FileHashEntry{SHA256: digest}
+	c.entries[blobKeyPrefix+blobID] = FileHashEntry{SHA256: digest, UsedDay: dayOf(time.Now())}
 	c.dirty = true
+}
+
+// touch records that an entry was used today; the index is rewritten once a day at most for
+// that.
+func (c *FileHashCache) touch(key string, entry FileHashEntry) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.touchLocked(key, entry)
+}
+
+func (c *FileHashCache) touchLocked(key string, entry FileHashEntry) {
+	if today := dayOf(time.Now()); entry.UsedDay != today {
+		entry.UsedDay = today
+		c.entries[key] = entry
+		c.dirty = true
+	}
+}
+
+// prune drops the entries of files that are gone and, when maxAge is set, the ones unused for
+// longer. An entry written by an older tc has no day yet and starts counting now.
+func (c *FileHashCache) prune(maxAge time.Duration, now time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	oldest := dayOf(now.Add(-maxAge))
+	for key, entry := range c.entries {
+		file := key[strings.LastIndexByte(key, 0)+1:]
+		_, err := os.Stat(file)
+		switch {
+		case !strings.HasPrefix(key, blobKeyPrefix) && errors.Is(err, fs.ErrNotExist),
+			maxAge > 0 && entry.UsedDay != 0 && entry.UsedDay < oldest:
+			delete(c.entries, key)
+		case entry.UsedDay == 0:
+			entry.UsedDay = dayOf(now)
+			c.entries[key] = entry
+		default:
+			continue
+		}
+		c.dirty = true
+	}
 }
 
 // Save writes updated file-hash cache entries to disk if any changed.
@@ -146,9 +199,7 @@ func (c *FileHashCache) Save() error {
 		return nil
 	}
 	snapshot := make(map[string]FileHashEntry, len(c.entries))
-	for k, v := range c.entries {
-		snapshot[k] = v
-	}
+	maps.Copy(snapshot, c.entries)
 	c.dirty = false
 	c.mu.Unlock()
 	return writeJSONAtomic(c.path, snapshot)

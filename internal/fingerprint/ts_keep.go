@@ -156,7 +156,7 @@ func addExportList(src []byte, pos int, names map[string]bool) {
 			return
 		}
 	}
-	for _, item := range bytes.Split(src[pos:pos+length], []byte(",")) {
+	for item := range bytes.SplitSeq(src[pos:pos+length], []byte(",")) {
 		words := allWords(item)
 		if len(words) == 0 || (len(words) > 1 && words[0] == kwType && words[1] != "as") {
 			continue

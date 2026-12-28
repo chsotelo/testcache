@@ -220,9 +220,10 @@ func TestVitestInstallMarkerInvalidates(t *testing.T) {
 // A dependency saved moments before the run cannot be told apart from one saved during it by
 // its timestamp, so that pass is not stored; once the file has rested the next pass is.
 func TestVitestFreshInputIsNotCached(t *testing.T) {
-	saved := freshInputMargin
-	freshInputMargin = time.Second
-	t.Cleanup(func() { freshInputMargin = saved })
+	saved, savedFine := freshInputMargin, fineInputMargin
+	// Both margins: a slow start would let the edit rest longer than the fine one.
+	freshInputMargin, fineInputMargin = 2*time.Second, 2*time.Second
+	t.Cleanup(func() { freshInputMargin, fineInputMargin = saved, savedFine })
 	projDir := setupFullFixtureCopy(t)
 	// The fixture was just copied: let it rest, so the edit below is the only fresh input.
 	time.Sleep(freshInputMargin + 100*time.Millisecond)

@@ -2,7 +2,9 @@ package vitest
 
 import (
 	"fmt"
+	"slices"
 	"sort"
+	"strings"
 
 	"github.com/chsotelo/testcache/internal/cache"
 	"github.com/chsotelo/testcache/internal/fingerprint"
@@ -36,7 +38,7 @@ func computeTargetBaseKey(env *runEnv, parsed ParsedArgs, target baseKeyTarget) 
 	// every existing cache key byte for byte.
 	if target.project.name != "" {
 		in.VitestProject = target.project.name + "\x00" + target.project.configHash
-		in.ProjectFiles = append(append([]cache.DepHash(nil), in.ProjectFiles...), env.projectInputHashes(target.project)...)
+		in.ProjectFiles = env.keyProjectFiles(target.project)
 	}
 	return fingerprint.ComputeBaseKey(in)
 }
@@ -59,10 +61,15 @@ func refreshInputsAfterRun(req persistResultsRequest, report reportPayload) stri
 	// Adopt the resolved projects first: they are stored with the config inputs, so the next
 	// run can key every (project, file) pair before it starts Vitest.
 	env.noteProjectRefusals(report.Projects)
-	if err := env.adoptConfigInputs(*report.MainInputs); err != nil {
+	if gone := deletedEnvFile(report.Projects); gone != "" {
+		return "an env file was deleted while the tests ran: " + relSlashPath(env.proj.RepoRoot, gone)
+	}
+	started := startedProjects(report.Modules)
+	complete := startedEvery(req.parsed, report.Projects, started)
+	if err := env.adoptConfigInputs(*report.MainInputs, complete); err != nil {
 		return fmt.Sprintf("config inputs could not be saved: %v", err)
 	}
-	env.adoptProjectInputs(*report.MainInputs)
+	env.adoptProjectInputs(*report.MainInputs, started)
 	if err := env.loadBaseInputs(); err != nil {
 		return fmt.Sprintf("project files unreadable after the run: %v", err)
 	}
@@ -73,22 +80,41 @@ func refreshInputsAfterRun(req persistResultsRequest, report reportPayload) stri
 	return req.window.rejectProjectFiles(env)
 }
 
-// projectInputHashes hashes the files the last run saw one Vitest project load. They join
-// that project's key on top of the files shared by the whole run.
-func (e *runEnv) projectInputHashes(id projectIdentity) []cache.DepHash {
-	if len(id.inputFiles) == 0 {
-		return nil
-	}
-	out := make([]cache.DepHash, 0, len(id.inputFiles))
-	for _, rel := range id.inputFiles {
-		abs := joinRepoPath(e.proj.RepoRoot, rel)
-		digest, err := hashProjectFile(e.hasher, abs)
-		if err != nil {
-			digest = hashMissing
-		}
-		out = append(out, cache.DepHash{Path: rel, Hash: digest})
+func startedProjects(modules []reportModule) map[string]bool {
+	out := make(map[string]bool)
+	for _, m := range modules {
+		out[m.ProjectName] = true
 	}
 	return out
+}
+
+// startedEvery reports whether the run started a test file of every project of the config.
+// Only then has every globalSetup run, so that what was not read is no longer an input.
+func startedEvery(parsed ParsedArgs, projects []reportedProject, started map[string]bool) bool {
+	if len(cliProjectFilters(parsed)) > 0 {
+		return false
+	}
+	return !slices.ContainsFunc(projects, func(p reportedProject) bool { return !started[p.Name] })
+}
+
+// union returns the items of both lists, sorted and unique.
+func union(a, b []string) []string {
+	out := slices.Concat(a, b)
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+// deletedEnvFile returns an env file that existed when a project's config was resolved and
+// is gone now.
+func deletedEnvFile(projects []reportedProject) string {
+	for _, p := range projects {
+		for _, file := range p.EnvFiles {
+			if !fileExists(file) {
+				return file
+			}
+		}
+	}
+	return ""
 }
 
 // noteProjectRefusals installs the projects the reporter resolved, so a pass of a project
@@ -100,19 +126,20 @@ func (e *runEnv) noteProjectRefusals(projects []reportedProject) {
 
 // adoptProjectInputs stores the main-process files each Vitest project was seen to load, so
 // a setup file of one project joins that project's key and not every other project's.
-func (e *runEnv) adoptProjectInputs(reported reportMainInputs) {
+func (e *runEnv) adoptProjectInputs(reported reportMainInputs, started map[string]bool) {
 	if !e.projects.active || len(reported.PerProject) == 0 {
 		return
 	}
-	root := relSlashPath(e.proj.RepoRoot, e.proj.ProjectRoot)
-	configFile := relSlashPath(e.proj.RepoRoot, e.proj.BaseConfigFile)
 	for name, files := range reported.PerProject {
 		id, ok := e.projects.lookup(name)
 		if !ok || !id.cacheable() {
 			continue
 		}
-		key := cache.ConfigInputsKey(root, configFile, "", name)
+		key := e.inputsKey(name)
 		rec := cache.ConfigInputs{Key: key, Files: normalizeRepoPaths(e.proj.RepoRoot, files)}
+		if previous := e.store.LoadConfigInputs(key); previous != nil && !started[name] {
+			rec.Files = union(previous.Files, rec.Files)
+		}
 		if err := e.store.SaveConfigInputs(rec); err != nil {
 			continue
 		}
@@ -163,7 +190,10 @@ func sameConfigInputs(a, b cache.ConfigInputs) bool {
 			return false
 		}
 	}
-	return a.EnvDir == b.EnvDir && stringSlicesEqual(a.Files, b.Files) && stringSlicesEqual(a.EnvKeys, b.EnvKeys)
+	if (a.RerunTriggers == nil) != (b.RerunTriggers == nil) || !slices.Equal(a.RerunTriggers, b.RerunTriggers) {
+		return false
+	}
+	return a.Root == b.Root && a.EnvDir == b.EnvDir && slices.Equal(a.Files, b.Files) && slices.Equal(a.EnvKeys, b.EnvKeys)
 }
 
 // storedProjects is the project scope in the form the config-inputs record keeps: sorted by
@@ -176,9 +206,8 @@ func (e *runEnv) storedProjects() []cache.ConfigProject {
 	for _, name := range e.projects.order {
 		id := e.projects.byName[name]
 		rec := cache.ConfigProject{Name: id.name, ConfigFile: id.configFile, ConfigHash: id.configHash, Reason: id.reason}
-		if id.root != "" {
-			rec.Root = relSlashPath(e.proj.RepoRoot, id.root)
-		}
+		rec.Root = e.relDir(id.root)
+		rec.EnvDir = e.relDir(id.envDir)
 		out = append(out, rec)
 	}
 	return out
@@ -193,9 +222,8 @@ func (e *runEnv) restoreProjects() {
 	scope := projectScope{active: true, byName: make(map[string]projectIdentity, len(e.cfgInputs.Projects))}
 	for _, rec := range e.cfgInputs.Projects {
 		id := projectIdentity{name: rec.Name, configFile: rec.ConfigFile, configHash: rec.ConfigHash, reason: rec.Reason}
-		if rec.Root != "" {
-			id.root = joinRepoPath(e.proj.RepoRoot, rec.Root)
-		}
+		id.root = e.absDir(rec.Root)
+		id.envDir = e.absDir(rec.EnvDir)
 		scope.byName[id.name] = id
 		scope.order = append(scope.order, id.name)
 	}
@@ -203,16 +231,25 @@ func (e *runEnv) restoreProjects() {
 }
 
 // adoptConfigInputs stores the main-process inputs of the run that just finished when they
-// differ from the record the base keys were computed with.
-func (e *runEnv) adoptConfigInputs(reported reportMainInputs) error {
+// differ from the record the base keys were computed with. An incomplete run only adds to it.
+func (e *runEnv) adoptConfigInputs(reported reportMainInputs, complete bool) error {
 	rec := cache.ConfigInputs{
 		Key:      e.cfgInputsKey,
 		Files:    normalizeRepoPaths(e.proj.RepoRoot, reported.Files),
 		EnvKeys:  normalizeEnvKeys(reported.EnvKeys),
 		Projects: e.storedProjects(),
+
+		RerunTriggers: replaceAll(reported.ForceRerunTriggers, e.proj.RepoRoot+"/", repoMarker),
+	}
+	if !complete && e.cfgInputs != nil {
+		rec.Files = union(e.cfgInputs.Files, rec.Files)
+		rec.EnvKeys = union(e.cfgInputs.EnvKeys, rec.EnvKeys)
+	}
+	if reported.Root != "" {
+		rec.Root = e.relDir(resolveRealPath(reported.Root))
 	}
 	if reported.EnvDir != "" {
-		rec.EnvDir = relSlashPath(e.proj.RepoRoot, resolveRealPath(reported.EnvDir))
+		rec.EnvDir = e.relDir(resolveRealPath(reported.EnvDir))
 	}
 	if e.cfgInputs != nil && sameConfigInputs(rec, *e.cfgInputs) {
 		return nil
@@ -222,6 +259,44 @@ func (e *runEnv) adoptConfigInputs(reported reportMainInputs) error {
 	}
 	e.cfgInputs = &rec
 	return nil
+}
+
+// repoMarker stands for the repository root in what every checkout shares.
+const repoMarker = "<repo>/"
+
+// rerunTriggers returns the forceRerunTriggers of the last run, nil when they are unknown.
+func (e *runEnv) rerunTriggers() []string {
+	if e.cfgInputs == nil {
+		return nil
+	}
+	return replaceAll(e.cfgInputs.RerunTriggers, repoMarker, e.proj.RepoRoot+"/")
+}
+
+// replaceAll replaces in every item, keeping nil apart from empty.
+func replaceAll(items []string, old, next string) []string {
+	if items == nil {
+		return nil
+	}
+	out := make([]string, len(items))
+	for i, item := range items {
+		out[i] = strings.ReplaceAll(item, old, next)
+	}
+	return out
+}
+
+// relDir and absDir convert a directory to and from its record form; "" stays unset.
+func (e *runEnv) relDir(abs string) string {
+	if abs == "" {
+		return ""
+	}
+	return relSlashPath(e.proj.RepoRoot, abs)
+}
+
+func (e *runEnv) absDir(rel string) string {
+	if rel == "" {
+		return ""
+	}
+	return joinRepoPath(e.proj.RepoRoot, rel)
 }
 
 // normalizeRepoPaths converts absolute paths to sorted, unique repo-relative slash paths.

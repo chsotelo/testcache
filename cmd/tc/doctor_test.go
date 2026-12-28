@@ -51,8 +51,8 @@ func TestDoctorNodePreloadFile(t *testing.T) {
 // NODE_OPTIONS naming a preload that is gone breaks every Node process: the one hard failure.
 func TestDoctorNodePreloadActive(t *testing.T) {
 	inactive := installedScene(t, integrate.NodePreloadSource(), nil)
-	if got := checkNodePreloadActive(inactive); got.level != doctorWarn {
-		t.Fatalf("an unset NODE_OPTIONS is a warning, got %+v", got)
+	if got := checkNodePreloadActive(inactive); got.level != doctorOK || !strings.Contains(got.detail, "--global") {
+		t.Fatalf("not activated is normal and says how to activate, got %+v", got)
 	}
 
 	env := map[string]string{}
@@ -73,8 +73,8 @@ func TestDoctorNodePreloadActive(t *testing.T) {
 func TestDoctorScriptShell(t *testing.T) {
 	env := map[string]string{}
 	scene := installedScene(t, nil, env)
-	if got := checkScriptShell(scene); got.level != doctorWarn {
-		t.Fatalf("an unset script shell is a warning, got %+v", got)
+	if got := checkScriptShell(scene); got.level != doctorOK {
+		t.Fatalf("an unset script shell is not a problem by itself, got %+v", got)
 	}
 	env[envScriptShellPnpmRT] = filepath.Join(t.TempDir(), "gone", shellShimName)
 	if got := checkScriptShell(scene); got.level != doctorFail {

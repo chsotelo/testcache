@@ -27,6 +27,8 @@ const (
 	envScriptShellNpmRT  = "npm_config_script_shell"
 	rerunInstaller       = "run scripts/install.sh again"
 	notActiveInShell     = "not active in this shell (open a new one after installing)"
+	activateHint         = "run the installer with --global (scripts/install.sh --global, or get.sh | sh -s -- --global)"
+	notActivated         = "not activated machine-wide; to activate, " + activateHint
 )
 
 // doctorCheck is one line of `tc doctor`.
@@ -117,9 +119,22 @@ func checkNodePreloadActive(scene doctorScene) doctorCheck {
 		path = named
 	}
 	if !strings.Contains(options, path) {
-		return doctorCheck{doctorWarn, name, "NODE_OPTIONS does not load it: " + notActiveInShell}
+		return preloadNotLoaded(scene, name)
 	}
 	return doctorCheck{doctorOK, name, "NODE_OPTIONS loads " + path}
+}
+
+// preloadNotLoaded tells an activation this shell did not load, which is worth a warning, from
+// one that was never asked for.
+func preloadNotLoaded(scene doctorScene, name string) doctorCheck {
+	switch a := readActivation(scene.getenv); {
+	case a.preload:
+		return doctorCheck{doctorWarn, name, "NODE_OPTIONS does not load it: " + notActiveInShell}
+	case a.block || a.npm:
+		return doctorCheck{doctorOK, name, "not activated, package scripts only; to add it, " + activateHint}
+	default:
+		return doctorCheck{doctorOK, name, notActivated}
+	}
 }
 
 // findMissingPreload returns a tc preload that NODE_OPTIONS requires and that does not exist,

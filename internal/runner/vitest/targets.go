@@ -132,8 +132,8 @@ func isVitestFile(projRoot, absPath string) bool {
 
 func trimJSExt(p string) (string, bool) {
 	for _, ext := range []string{".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts"} {
-		if strings.HasSuffix(p, ext) {
-			return strings.TrimSuffix(p, ext), true
+		if before, ok := strings.CutSuffix(p, ext); ok {
+			return before, true
 		}
 	}
 	return p, false

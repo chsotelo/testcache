@@ -30,6 +30,8 @@ for target in $TARGETS; do
     go build -trimpath -ldflags "-s -w -X main.version=$TAG" -o "$stage/bin/tc" ./cmd/tc)
   cp "$REPO_ROOT/scripts/install.sh" "$REPO_ROOT/scripts/uninstall.sh" "$REPO_ROOT/scripts/rcblock.sh" "$stage/scripts/"
   cp "$REPO_ROOT/LICENSE" "$REPO_ROOT/NOTICE" "$REPO_ROOT/README.md" "$stage/"
+  mkdir -p "$stage/docs"
+  cp "$REPO_ROOT"/docs/*.md "$stage/docs/"
   tar -C "$DIST" -czf "$DIST/$name.tar.gz" "$name"
   rm -rf "$stage"
 done

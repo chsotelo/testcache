@@ -143,7 +143,7 @@ func isMeaningfulComment(body []byte) bool {
 }
 
 func containsNewline(data []byte) bool {
-	for i := 0; i < len(data); i++ {
+	for i := range data {
 		b := data[i]
 		if b == '\n' || b == '\r' {
 			return true

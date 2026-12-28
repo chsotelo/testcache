@@ -76,7 +76,7 @@ func TestEncodeLineKeepsEmptyFieldsExplicit(t *testing.T) {
 
 func TestEncodeLineTrimsHugeArgv(t *testing.T) {
 	rec := buildSampleRecord("r1", 1)
-	for i := 0; i < 5000; i++ {
+	for range 5000 {
 		rec.Argv = append(rec.Argv, strings.Repeat("x", 300))
 	}
 	line, err := EncodeLine(rec)
@@ -121,7 +121,7 @@ func TestHelperAppendProcess(t *testing.T) {
 	lines, _ := strconv.Atoi(os.Getenv(envHelperLines))
 	maxBytes, _ := strconv.ParseInt(os.Getenv(envHelperMax), 10, 64)
 	log := Log{Dir: dir, MaxBytes: maxBytes}
-	for seq := 0; seq < lines; seq++ {
+	for seq := range lines {
 		line, err := EncodeLine(buildSampleRecord(os.Getenv(envHelperID), seq))
 		if err == nil {
 			err = log.AppendLine(line)
@@ -137,7 +137,7 @@ func appendFromProcesses(t *testing.T, log Log, procs, lines int) {
 	t.Helper()
 	var wg sync.WaitGroup
 	failures := make(chan string, procs)
-	for p := 0; p < procs; p++ {
+	for p := range procs {
 		wg.Add(1)
 		go func(id int) {
 			defer wg.Done()
@@ -206,7 +206,7 @@ func TestRotationUnderConcurrencyKeepsEveryLineWhole(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, raw := range strings.Split(strings.TrimSuffix(string(data), "\n"), "\n") {
+		for raw := range strings.SplitSeq(strings.TrimSuffix(string(data), "\n"), "\n") {
 			if !json.Valid([]byte(raw)) {
 				t.Fatalf("%s holds a torn line: %q", e.Name(), raw)
 			}
@@ -220,7 +220,7 @@ func TestRotationUnderConcurrencyKeepsEveryLineWhole(t *testing.T) {
 func TestRotationKeepsThreeFilesOldestFirst(t *testing.T) {
 	log := Log{Dir: t.TempDir(), MaxBytes: 600}
 	const total = 40
-	for seq := 0; seq < total; seq++ {
+	for seq := range total {
 		line, err := EncodeLine(buildSampleRecord("r1", seq))
 		if err != nil {
 			t.Fatal(err)
@@ -290,7 +290,7 @@ func TestReadRepoHistoryLooksBackALimitedNumberOfRuns(t *testing.T) {
 	log := Log{Dir: t.TempDir(), MaxBytes: DefaultMaxBytes}
 	const total = historyLimit + 25
 	var content []byte
-	for seq := 0; seq < total; seq++ {
+	for seq := range total {
 		line, err := EncodeLine(buildSampleRecord("r1", seq))
 		if err != nil {
 			t.Fatal(err)

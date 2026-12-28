@@ -17,6 +17,8 @@ type holeCase struct {
 	// name is the test file, tests/hole-<name>.test.ts.
 	name  string
 	files map[string]string
+	// links maps a symlink made before the first run to its target.
+	links map[string]string
 	// test is the body of the test file, after the vitest import.
 	test   string
 	mutate func(t *testing.T, projDir string)
@@ -69,6 +71,11 @@ func runHoleCases(t *testing.T, projDir string, cases []holeCase) {
 		}
 		for rel, content := range c.files {
 			writeProjectFile(t, projDir, rel, content)
+		}
+		for link, target := range c.links {
+			if err := os.Symlink(target, filepath.Join(projDir, filepath.FromSlash(link))); err != nil {
+				t.Fatal(err)
+			}
 		}
 		writeProjectFile(t, projDir, holeTarget(c.name), "import { expect, it, vi, beforeAll, afterAll } from 'vitest';\n"+c.test)
 		active = append(active, c)
@@ -184,10 +191,10 @@ func fileAccessCases(outside string) []holeCase {
 func symlinkReadCase(name, call, want string) holeCase {
 	dir := "data/" + name
 	return holeCase{
-		name:  name,
-		files: map[string]string{dir + "/v1.txt": "v1", dir + "/v2.txt": "v2"},
-		test: fmt.Sprintf("import fs from 'node:fs';\nit('follows', () => { if (!fs.existsSync('%s/cur.txt')) fs.symlinkSync('v1.txt', '%s/cur.txt'); expect(%s).toContain('%s'); });\n",
-			dir, dir, call, want),
+		name:   name,
+		files:  map[string]string{dir + "/v1.txt": "v1", dir + "/v2.txt": "v2"},
+		links:  map[string]string{dir + "/cur.txt": "v1.txt"},
+		test:   fmt.Sprintf("import fs from 'node:fs';\nit('follows', () => { expect(%s).toContain('%s'); });\n", call, want),
 		mutate: relink(dir+"/cur.txt", "v2.txt"),
 	}
 }

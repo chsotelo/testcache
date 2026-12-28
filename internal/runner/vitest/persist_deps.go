@@ -66,7 +66,9 @@ func loadModuleDeps(req loadModuleDepsRequest) moduleDepsResult {
 	facts := req.facts.collect(all)
 	importers = append(importers, req.facts.starBarrels(all, importers)...)
 	uncacheable := firstReason(cf.UncacheableReason, facts.uncacheable)
-	if outside := req.paths.outsideModules(append(append([]string(nil), executed...), facts.modules...)); uncacheable == "" && len(outside) > 0 {
+	ran := append(append(append([]string(nil), executed...), cf.LoadedFiles...), facts.modules...)
+	ran = append(ran, facts.mocked...)
+	if outside := req.paths.outsideModules(ran); uncacheable == "" && len(outside) > 0 {
 		uncacheable = outsideRootReason(req.repoRoot, outside)
 	}
 	whole, jsonDeps := importers, []string(nil)
@@ -78,20 +80,43 @@ func loadModuleDeps(req loadModuleDepsRequest) moduleDepsResult {
 	raw = append(raw, cf.FsExists...)
 	raw = append(raw, defaultSnapshotAbsPath(req.absTestPath))
 	raw = append(raw, facts.modules...)
-	globs := collectTestGlobs(collectGlobsRequest{
+	var testDir []string
+	if rel := relSlashPath(req.repoRoot, req.paths.resolve(req.absTestPath)); rel != ".." && !strings.HasPrefix(rel, "../") {
+		testDir = []string{fingerprint.JoinDep(rel, fingerprint.DepMode)}
+	}
+	globs, unlisted := collectTestGlobs(collectGlobsRequest{
 		repoRoot: req.repoRoot, absTestPath: req.absTestPath,
-		importers: append(append([]string(nil), importers...), facts.sideEffects...), globIndex: req.globIndex, paths: req.paths,
+		// Loading a module runs its eager globs, so a loaded one counts too.
+		importers: slices.Concat(importers, facts.sideEffects, loaded), globIndex: req.globIndex, paths: req.paths,
 	})
 	code := make(map[string]struct{})
 	for _, dep := range append(req.paths.normalizeDeps(append(slices.Clone(importers), loaded...)), jsonDeps...) {
 		code[dep] = struct{}{}
 	}
+	deps := slices.Concat(req.paths.normalizeDeps(raw), req.paths.accessDeps(cf, facts, req.absTestPath), jsonDeps, testDir)
 	return moduleDepsResult{
 		present: cf.FsPresent,
-		deps:    append(append(req.paths.normalizeDeps(raw), req.paths.accessDeps(cf, facts, req.absTestPath)...), jsonDeps...), globs: globs,
-		envVars: normalizeEnvKeys(cf.EnvReads), uncacheableReason: uncacheable, fallback: !hasCov,
+		deps:    deps, globs: globs, loadOnly: loadOnly(deps, req.paths.normalizeDeps(loaded)),
+		envVars: normalizeEnvKeys(cf.EnvReads), uncacheableReason: firstReason(uncacheable, unlisted), fallback: !hasCov,
 		modules: code,
 	}
+}
+
+// loadOnly returns the loaded modules whose content no other dependency covers.
+func loadOnly(deps, loaded []string) []string {
+	covered := make(map[string]struct{}, len(deps))
+	for _, d := range deps {
+		if _, kind := fingerprint.SplitDep(d); kind == fingerprint.DepPlain || kind == fingerprint.DepRaw {
+			covered[depFile(d)] = struct{}{}
+		}
+	}
+	var out []string
+	for _, m := range loaded {
+		if _, ok := covered[m]; !ok {
+			out = append(out, m)
+		}
+	}
+	return out
 }
 
 // jsonReadWhole stands for every read of a JSON file.
@@ -281,6 +306,7 @@ func (r *realPaths) accessDeps(cf coverageFile, facts loadedFacts, absTestPath s
 	add(facts.lists, fingerprint.DepPlain, true)
 	add(cf.FsTrees, fingerprint.DepTree, true)
 	add(cf.FsModes, fingerprint.DepMode, false)
+	add(facts.mocked, fingerprint.DepMode, false)
 	for _, p := range cf.FsLinks {
 		if rel, ok := r.linkPath(p); ok {
 			out = append(out, fingerprint.JoinDep(rel, fingerprint.DepLink))

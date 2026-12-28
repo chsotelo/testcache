@@ -1,10 +1,8 @@
 package vitest
 
 import (
-	"encoding/json"
 	"fmt"
 	"io"
-	"os"
 	"sort"
 	"strings"
 
@@ -53,12 +51,8 @@ func (t resultTally) plus(o resultTally) resultTally {
 
 // tallyRunReport counts what the Vitest process just ran, from the report tc-reporter.mjs wrote.
 func tallyRunReport(reportPath string) resultTally {
-	data, err := os.ReadFile(reportPath)
+	report, err := readReport(reportPath)
 	if err != nil {
-		return resultTally{}
-	}
-	var report reportPayload
-	if err := json.Unmarshal(data, &report); err != nil {
 		return resultTally{}
 	}
 	tally := resultTally{known: true}
@@ -83,24 +77,14 @@ func tallyRunReport(reportPath string) resultTally {
 // worker that dies, out of memory for instance, takes its file out of the report. Without a
 // report nothing is known about any file and the run summary says so on its own.
 func filesWithoutResult(reportPath string, misses []*targetState) []string {
-	data, err := os.ReadFile(reportPath)
+	report, err := readReport(reportPath)
 	if err != nil {
 		return nil
 	}
-	var report reportPayload
-	if err := json.Unmarshal(data, &report); err != nil {
-		return nil
-	}
-	reported := make(map[string]struct{}, 2*len(report.Modules))
-	for _, mod := range report.Modules {
-		abs := resolveRealPath(mod.TestPath)
-		reported[mod.ProjectName+"\x00"+abs] = struct{}{}
-		// A file whose project was not known before the run is matched by path alone.
-		reported["\x00"+abs] = struct{}{}
-	}
+	reported := reportedPairs(report.Modules)
 	var missing []string
 	for _, st := range misses {
-		if _, ok := reported[st.project.name+"\x00"+st.absPath]; !ok {
+		if !reported.has(st) {
 			missing = append(missing, st.relPath)
 		}
 	}
@@ -129,26 +113,15 @@ func printMissingResults(w io.Writer, missing []string) {
 		len(missing), noun, owner, strings.Join(named, ", "), more)
 }
 
-// savedByHit is the wall-clock time a cached file saves: its share of the run that stored
-// it, or its own test time for an entry stored before shares were recorded.
-func savedByHit(wallShareMs, durationMs int64) int64 {
-	if wallShareMs > 0 {
-		return wallShareMs
-	}
-	return durationMs
-}
-
-// replayCachedHits prints every cached file and returns the time saved and what was replayed.
-func replayCachedHits(w io.Writer, hits []*targetState) (int64, resultTally) {
+// replayCachedHits prints every cached file and returns what was replayed.
+func replayCachedHits(w io.Writer, hits []*targetState) resultTally {
 	tally := resultTally{known: true}
 	if len(hits) == 0 {
-		return 0, tally
+		return tally
 	}
 	sort.Slice(hits, func(i, j int) bool { return hits[i].relPath < hits[j].relPath })
-	var savedMs int64
 	for _, st := range hits {
 		e := st.hit
-		savedMs += savedByHit(e.WallShareMs, e.DurationMs)
 		tally.files++
 		tally.tests += e.TestsTotal
 		tally.passedTests += e.TestsPassed
@@ -158,7 +131,7 @@ func replayCachedHits(w io.Writer, hits []*targetState) (int64, resultTally) {
 		}
 		fmt.Fprintln(w, formatCachedLine(st.relPath, e))
 	}
-	return savedMs, tally
+	return tally
 }
 
 // printCombinedTotals prints Vitest-style totals for the whole selection, cached plus run.

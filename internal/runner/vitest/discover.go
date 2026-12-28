@@ -171,7 +171,7 @@ func findPackageDir(projRoot, repoRoot, binPath, pkgName string) string {
 	if binPath != "" && pkgName == string(pkgVitest) {
 		if realBin, err := filepath.EvalSymlinks(binPath); err == nil {
 			dir := filepath.Dir(realBin)
-			for i := 0; i < 3; i++ {
+			for range 3 {
 				if fileExists(filepath.Join(dir, string(manifestPkgJSON))) {
 					return dir
 				}

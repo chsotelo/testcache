@@ -2,7 +2,7 @@ package runlog
 
 import (
 	"fmt"
-	"sort"
+	"slices"
 	"time"
 )
 
@@ -65,7 +65,7 @@ func findBaselineMedian(rec Record, history []Record) (time.Duration, bool) {
 	if len(samples) < slowRunMinSamples {
 		return 0, false
 	}
-	sort.Slice(samples, func(i, j int) bool { return samples[i] < samples[j] })
+	slices.Sort(samples)
 	mid := len(samples) / 2
 	median := samples[mid]
 	if len(samples)%2 == 0 {

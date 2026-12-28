@@ -22,6 +22,9 @@ type walkResult struct {
 	// symlinked is set when any directory or file is reached through a link: Vitest filters
 	// on the path through the link, tc stores the real one.
 	symlinked bool
+	// links are the symlinks met, as absolute paths: git may not track them, or there
+	// may be no git.
+	links []string
 }
 
 type treeWalker struct {
@@ -97,6 +100,7 @@ func (w *treeWalker) dir(dir string) {
 		isDir := entry.IsDir()
 		if entry.Type()&fs.ModeSymlink != 0 {
 			w.out.symlinked = true
+			w.out.links = append(w.out.links, p)
 			info, err := os.Stat(p)
 			isDir = err == nil && info.IsDir()
 		}

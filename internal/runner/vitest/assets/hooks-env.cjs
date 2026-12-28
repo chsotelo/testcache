@@ -1,6 +1,7 @@
 // Records which environment variables code reads.
 const { createRequire, syncBuiltinESMExports } = require('node:module');
 const path = require('node:path');
+const { isProxy } = require('node:util/types');
 const { toPathString, mirrorFunction, hookFunction } = require('./hooks-common.cjs');
 
 const fs = createRequire(__filename)('node:fs');
@@ -154,13 +155,37 @@ function installEnvHook(rawEnv, record) {
     writable: true,
     enumerable: true,
   });
+  installListingHooks(envProxy, recordEnvKey, () => {
+    listing = null;
+  });
   installStructuredClone(rawEnv, envProxy, recordEnvKey, record);
   installHomedir(recordEnvKey);
   syncBuiltinESMExports();
 }
 
+// To the proxy these calls look like Object.keys, which reveals names only. But the first one
+// hands out every value, and after the other two the caller asks for the descriptors itself.
+function installListingHooks(envProxy, recordEnvKey, closeListing) {
+  const after = (holder, name, seen) => {
+    const orig = holder[name];
+    holder[name] = mirrorFunction(
+      function tcListingHook(target) {
+        const out = orig(target);
+        if (target === envProxy) seen(out);
+        return out;
+      },
+      orig,
+      () => {},
+    );
+  };
+  after(Object, 'getOwnPropertyDescriptors', (descriptors) => Object.keys(descriptors).forEach((key) => recordEnvKey(key)));
+  after(Object, 'getOwnPropertyNames', closeListing);
+  after(Reflect, 'ownKeys', closeListing);
+}
+
 // structuredClone refuses a proxy, so cloning process.env, which Node allows, has to clone a
-// copy of it. Only the plain objects and arrays around it are rebuilt.
+// copy of it. Only the plain objects and arrays around it are rebuilt: any other proxy still
+// throws, as it does without tc.
 function installStructuredClone(rawEnv, envProxy, recordEnvKey, record) {
   const origClone = globalThis.structuredClone;
   if (typeof origClone !== 'function') return;
@@ -170,10 +195,12 @@ function installStructuredClone(rawEnv, envProxy, recordEnvKey, record) {
       for (const key of Object.keys(rawEnv)) recordEnvKey(key);
       return { ...rawEnv };
     }
-    if (depth > 8 || value === null || typeof value !== 'object') return value;
-    if (Array.isArray(value)) return value.map((item) => plain(item, depth + 1));
-    if (Object.getPrototypeOf(value) !== Object.prototype) return value;
-    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, plain(item, depth + 1)]));
+    if (depth > 8 || value === null || typeof value !== 'object' || isProxy(value)) return value;
+    const isArray = Array.isArray(value);
+    if (!isArray && Object.getPrototypeOf(value) !== Object.prototype) return value;
+    const copy = Object.fromEntries(Object.entries(value).map(([key, item]) => [key, plain(item, depth + 1)]));
+    // An array may hold named properties too, and structuredClone clones or refuses them.
+    return isArray ? Object.assign(new Array(value.length), copy) : copy;
   };
   globalThis.structuredClone = mirrorFunction(
     function tcStructuredClone(value, ...rest) {

@@ -1,0 +1,10 @@
+{
+  "name": "testcache-assets-tests",
+  "private": true,
+  "scripts": {
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "vitest": "5.1.1"
+  }
+}

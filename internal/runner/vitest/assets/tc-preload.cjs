@@ -2,7 +2,7 @@
 // environment or a setup file runs. It must never fail the worker: without it the setup file
 // installs the hooks and refuses to cache what it could not observe.
 try {
-  require('./worker-hooks.cjs').preload();
+  require('./worker-bundle.cjs').preload();
 } catch {
   // Reported by the setup file, which loads the same module.
 }

@@ -17,6 +17,8 @@ const (
 // scriptHome is a throwaway HOME with a release layout (bin/tc and scripts/) to install from.
 type scriptHome struct {
 	home, release, prefix string
+	shell                 string
+	noNode                bool
 }
 
 func newScriptHome(t *testing.T) scriptHome {
@@ -25,7 +27,7 @@ func newScriptHome(t *testing.T) scriptHome {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := scriptHome{home: filepath.Join(root, "home"), release: filepath.Join(root, "release"), prefix: filepath.Join(root, "prefix")}
+	s := scriptHome{home: filepath.Join(root, "home"), release: filepath.Join(root, "release"), prefix: filepath.Join(root, "prefix"), shell: "/bin/bash"}
 	binary, err := os.ReadFile(buildTC(t).tc)
 	if err != nil {
 		t.Fatal(err)
@@ -50,20 +52,24 @@ esac
 	return s
 }
 
-func (s scriptHome) run(prefixEnv, script string) (string, error) {
-	cmd := exec.Command("bash", script)
+func (s scriptHome) env(prefixEnv string) []string {
 	path := filepath.Join(s.home, "tools") + ":/usr/bin:/bin"
-	if node, err := exec.LookPath("node"); err == nil {
+	if node, err := exec.LookPath("node"); err == nil && !s.noNode {
 		path += ":" + filepath.Dir(node)
 	}
-	cmd.Env = []string{"HOME=" + s.home, "PATH=" + path, "SHELL=/bin/bash", "PREFIX=" + prefixEnv}
+	return []string{"HOME=" + s.home, "PATH=" + path, "SHELL=" + s.shell, "PREFIX=" + prefixEnv}
+}
+
+func (s scriptHome) run(prefixEnv, script string, args ...string) (string, error) {
+	cmd := exec.Command("bash", append([]string{script}, args...)...)
+	cmd.Env = s.env(prefixEnv)
 	out, err := cmd.CombinedOutput()
 	return string(out), err
 }
 
-func (s scriptHome) install(t *testing.T) string {
+func (s scriptHome) install(t *testing.T, args ...string) string {
 	t.Helper()
-	out, err := s.run(s.prefix, filepath.Join(s.release, "scripts", "install.sh"))
+	out, err := s.run(s.prefix, filepath.Join(s.release, "scripts", "install.sh"), args...)
 	if err != nil {
 		t.Fatalf("install: %v\n%s", err, out)
 	}
@@ -77,6 +83,24 @@ func readFile(t *testing.T, path string) string {
 		t.Fatal(err)
 	}
 	return string(data)
+}
+
+// A custom userconfig still naming tc-shell is found even without npm on PATH.
+func TestUninstallSeesACustomUserconfig(t *testing.T) {
+	s := newScriptHome(t)
+	s.install(t)
+	custom := filepath.Join(s.home, "custom-npmrc")
+	writeFile(t, custom, "script-shell="+filepath.Join(s.prefix, "bin", "tc-shell")+"\n", 0o600)
+	if err := os.Remove(filepath.Join(s.home, "tools", "npm")); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("bash", filepath.Join(s.prefix, "lib", "testcache", "uninstall.sh"))
+	s.noNode = true
+	cmd.Env = append(s.env(""), "NPM_CONFIG_USERCONFIG="+custom)
+	out, err := cmd.CombinedOutput()
+	if err == nil || !strings.Contains(string(out), custom) {
+		t.Fatalf("the leftover reference must be reported: %v\n%s", err, out)
+	}
 }
 
 // A dotfiles setup: ~/.zshenv is a symlink. Install and uninstall edit the file it points to,
@@ -93,7 +117,7 @@ func TestInstallKeepsSymlinkedRCFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	s.install(t)
+	s.install(t, "--global")
 	first := readFile(t, dotfile)
 	writeFile(t, dotfile, first+"export AFTER=1\n", 0o640)
 	s.install(t)
@@ -134,7 +158,7 @@ func TestInstallKeepsSymlinkedRCFiles(t *testing.T) {
 		t.Fatalf("tc-shell must keep working: %q %v", got, err)
 	}
 	// Installing again brings the real one back.
-	s.install(t)
+	s.install(t, "--global")
 	if target, err := os.Readlink(filepath.Join(s.prefix, "bin", shellShimName)); err != nil || target != "tc" {
 		t.Fatalf("tc-shell must be the link again: %q %v", target, err)
 	}
@@ -142,7 +166,7 @@ func TestInstallKeepsSymlinkedRCFiles(t *testing.T) {
 
 func TestInstallStopsOnAMissingEndMarker(t *testing.T) {
 	s := newScriptHome(t)
-	s.install(t)
+	s.install(t, "--global")
 	rc := filepath.Join(s.home, ".zshenv")
 	damaged := strings.Replace(readFile(t, rc), rcEnd+"\n", "", 1) + userRCLine + "\n"
 	writeFile(t, rc, damaged, 0o644)

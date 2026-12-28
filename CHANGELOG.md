@@ -2,6 +2,53 @@
 
 All notable changes to testcache (`tc`) are recorded here.
 
+## Unreleased
+
+### Changed
+
+- **The installer no longer activates `tc` by itself.** A fresh install puts only the binary and prints how to activate. `--global` activates machine-wide (`curl ... | sh -s -- --global`). An upgrade keeps the existing activation. `--no-integrations` installs the binary and changes no shell file or `.npmrc`; `--no-node-preload` activates only the script shell.
+- **`--global` reaches bash login shells.** It writes the block to `~/.zshenv` and, when the login shell is bash, to `~/.bashrc` and the file a bash login shell reads (`~/.profile` is created if none exists). Uninstall removes the block from every shell file.
+- **The first run after upgrading runs every file.** The cache format is now `tc/v15`: each Vitest project's own root, `envDir`, `.env` files and config files are part of its key.
+- **Revalidation is decided once when everything is cached.** With probability `revalidateRate` the run starts Vitest and re-runs that share of the files, so a fully cached run usually never starts Node, however large the suite. When Vitest starts anyway, each hit is still sampled on its own.
+- **A small run does not wait behind a full suite.** Runs of at most 5 files get one extra queue slot, unless they type-check or a config sets `maxConcurrentRuns`.
+- **Fewer passes are refused right after an edit.** The 2 s "modified just before the run" margin is 150 ms on local filesystems with nanosecond change times.
+- **Saved time is a conservative estimate**: the worker time of the replayed files divided by the parallelism of the run, plus one Vitest startup only when Vitest did not start.
+- **`tc doctor` reports a machine where `tc` is not activated as ok,** with how to activate.
+- **The README is short;** the reference moved to `docs/`.
+- **CI runs the test suite on every supported Vitest major.**
+
+### Fixed
+
+- **False passes found by review.** These now invalidate or are not cached: a `globalSetup` that connects or spawns through any library (or its own socket); one that lists the environment's variable names; what a plugin's start-up hook lists or checks for; `import.meta.glob` in a module shared by projects, with `as const` options, with a group or extglob pattern, or reaching outside the repository; `vi.mock<...>` with a generic that holds parentheses; symlinks retargeted during a run.
+- **Switching `--mode` back keeps the hits** of projects with setup files per mode.
+- **A file that prints more than 1 MiB is not cached**, and the daily gc prunes the file hash index.
+- **False passes.** Changes to a Vitest project's own `.env`, `envDir`, tsconfig and postcss files now invalidate, as do inputs of a project edited during the run and those of a config whose root is elsewhere.
+- **A module a test imports but never uses is a dependency** on what runs when it loads: a new top-level side effect or a deleted file invalidates.
+- **A module named by `vi.mock` must still exist.** Deleting or renaming it replayed the pass. Its content is still not an input.
+- **A custom environment, runner, snapshot environment or parallel setup file inside a Vitest 3 project is observed.** What it read while loading was missed.
+- **What a plugin hook of a project reads invalidates.**
+- **A pass that could not replace the entry of a failed re-run** can no longer keep that old entry alive.
+- **A full, read-only or deleted cache no longer fails passing tests.**
+- **`structuredClone` refuses a proxy again.** Under `tc` it cloned any proxy of a plain object, so a test that fails with `DataCloneError` in plain Vitest passed.
+- **DNS queries and `Object.getOwnPropertyDescriptors(process.env)` are seen.**
+- **Without V8 coverage, Vitest 3 passes are keyed on the static import graph,** which was found empty.
+- **`vitest related` honours custom `forceRerunTriggers`,** and `related` or `--changed` with `--shard` run plain Vitest, which shards the related files.
+- **A run that starts only some Vitest projects no longer drops what the others' `globalSetup` read,** which made their files miss on every later run.
+- **No `applies the same plugin multiple times` warning** on Vitest 5 inline projects.
+
+### Security
+
+- **A repository's `testcache.json` is trusted less.** Only the user config may set `alertCommand`. `trackJson` matches outside the repository are ignored. `maxAgeDays` applies to the repository's own cache only; unused repositories are removed by the user config's value.
+- **A crafted `.git` file cannot take another repository's cache.** The identity is confirmed by git's back reference; otherwise it is the checkout path.
+- **tc's git calls turn off fsmonitor, hooks and filters** from the repository's config.
+- **Installer values are quoted.** A prefix containing `${`, `;`, `#` or a backslash is not written to `.npmrc`, and one with whitespace or a double quote does not get the Node preload.
+- **Release artifacts carry a build provenance attestation:** `gh attestation verify <archive> --repo chsotelo/testcache`.
+
+### Added
+
+- **Vitest projects given as paths or globs are cached** (`test.projects: ['packages/*']`, a project's config file, a Vitest 3 workspace file). They ran every file on every run before.
+- **`tc report [--since <7d|24h|2026-01-31>] [--repo <path>] [--json | --markdown]`** summarizes the run log: time saved net of tc's own cost, hit rate and why passing files were not cached. In CI: `tc report --markdown >> "$GITHUB_STEP_SUMMARY"`.
+
 ## v0.5.0 - 2026-12-22
 
 ### Fixed

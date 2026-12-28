@@ -2,6 +2,7 @@ package vitest
 
 import (
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 )
@@ -10,15 +11,17 @@ import (
 //
 // Vitest runs a test when the test itself is a source or when a source is among the files it
 // imports, outside node_modules. A cached file is replayed when a source is the test or one
-// of the files its passing run executed or matched through import.meta.glob. A file without a
+// of the files its passing run loaded, executed or matched through import.meta.glob. A file without a
 // cached pass is handed to Vitest with the sources, and Vitest makes that choice itself.
 type relatedSelection struct {
 	sources []string
 	mu      sync.RWMutex
 	set     map[string]struct{}
-	// all is set when a source is one of Vitest's default rerun triggers (package.json, a
-	// Vite or Vitest config): Vitest then runs every test.
+	// all is set when a source matches a rerun trigger, by default package.json or a Vite or
+	// Vitest config, or the triggers are unknown: Vitest then may run every test.
 	all bool
+	// depFiles lists the files a recorded dependency stands for; nil means its own path.
+	depFiles func(dep string) []string
 }
 
 // newRelatedSelection resolves the sources the way Vitest does: against the project root.
@@ -38,6 +41,38 @@ func newRelatedSelection(projRoot string, sources []string) *relatedSelection {
 		}
 	}
 	return sel
+}
+
+// applyTriggers selects every test when a source matches one of the config's
+// forceRerunTriggers, or when they are unknown (nil). It matches more than Vitest, never less:
+// selecting one more cached pass is harmless.
+func (s *relatedSelection) applyTriggers(projRoot string, triggers []string) {
+	if triggers == nil {
+		s.all = true
+		return
+	}
+	for _, pattern := range triggers {
+		if strings.HasPrefix(pattern, "!") || s.matchesTrigger(projRoot, pattern) {
+			s.all = true
+			return
+		}
+	}
+}
+
+func (s *relatedSelection) matchesTrigger(projRoot, pattern string) bool {
+	base := filepath.ToSlash(projRoot)
+	if strings.HasPrefix(pattern, "**") {
+		// Such a pattern matches anywhere, also above the project.
+		base = "/"
+	}
+	// "a/**" matches "a" itself too.
+	for _, p := range []string{pattern, strings.TrimSuffix(pattern, "/**")} {
+		re := compileGlob(base, p)
+		if slices.ContainsFunc(s.sources, func(src string) bool { return re.MatchString(filepath.ToSlash(src)) }) {
+			return true
+		}
+	}
+	return false
 }
 
 // isDefaultRerunTrigger matches Vitest's default forceRerunTriggers:
@@ -65,8 +100,8 @@ func (s *relatedSelection) selects(repoRoot string, st *targetState) bool {
 	if st.variant == nil {
 		return false
 	}
-	for _, rel := range st.variant.Deps {
-		if s.has(filepath.Join(repoRoot, filepath.FromSlash(depFile(rel)))) {
+	for _, dep := range st.variant.Deps {
+		if s.hasAny(repoRoot, dep) {
 			return true
 		}
 	}
@@ -76,6 +111,16 @@ func (s *relatedSelection) selects(repoRoot string, st *targetState) bool {
 		}
 	}
 	return false
+}
+
+func (s *relatedSelection) hasAny(repoRoot, dep string) bool {
+	files := []string{depFile(dep)}
+	if s.depFiles != nil {
+		files = s.depFiles(dep)
+	}
+	return slices.ContainsFunc(files, func(rel string) bool {
+		return s.has(filepath.Join(repoRoot, filepath.FromSlash(rel)))
+	})
 }
 
 // underDir reports whether a source lies in dir. An import.meta.glob counts as importing

@@ -5,4 +5,11 @@ import { createRequire } from 'node:module';
 import * as vitest from 'vitest';
 const { afterAll, beforeAll, beforeEach, expect } = vitest;
 const aroundAll = 'aroundAll' in vitest ? vitest.aroundAll : undefined;
-await createRequire(import.meta.url)('./worker-hooks.cjs')({ afterAll, aroundAll, beforeAll, beforeEach, expect });
+let install;
+try {
+  install = createRequire(import.meta.url)('./worker-bundle.cjs');
+} catch {
+  // The cache was deleted during the run. The test still runs, and without a record of the
+  // hooks its pass is not stored.
+}
+await install?.({ afterAll, aroundAll, beforeAll, beforeEach, expect });

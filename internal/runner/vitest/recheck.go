@@ -65,11 +65,11 @@ func (w *runWindow) changedSince(env *runEnv, parsed ParsedArgs, st *targetState
 	}
 	deps = append(deps, cache.DepHash{Path: relSlashPath(env.proj.RepoRoot, st.absPath), Hash: fileHash})
 	for _, d := range deps {
-		if w.rejectFile(&now, inputDep, d) != "" {
+		if w.rejectDep(&now, d) != "" {
 			return changed
 		}
 	}
-	if w.rejectProjectFiles(&now) != "" {
+	if w.rejectProjectFiles(&now) != "" || w.rejectProjectInputs(&now, pre.project) != "" {
 		return changed
 	}
 	return ""

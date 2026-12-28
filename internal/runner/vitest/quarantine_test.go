@@ -35,7 +35,7 @@ func TestShouldRevalidateAndCryptoRand(t *testing.T) {
 	if shouldRevalidate(0.25, func() float64 { return 0.5 }) {
 		t.Fatalf("expected 0.5 >= 0.25 not to revalidate")
 	}
-	for i := 0; i < 10; i++ {
+	for range 10 {
 		v, err := cryptoRandFloat64()
 		if err != nil {
 			t.Fatalf("cryptoRandFloat64: %v", err)
@@ -71,13 +71,13 @@ func TestVitestForcedRevalidationRerunsHit(t *testing.T) {
 		t.Fatalf("expected warm hit code=%d out:\n%s\nerr:\n%s", code, out, errOut)
 	}
 
-	// Forced revalidation via seeded rand source re-runs both hits and keeps cache warm.
+	// Forced revalidation via seeded rand source re-runs a share of the hits.
 	code, out, errOut = runVitestWithOpts(t, runner.RunOptions{
 		WorkDir:     projDir,
 		RandFloat64: func() float64 { return 0.0 },
 	})
-	if code != 0 || !strings.Contains(out, summaryTwoRuns) {
-		t.Fatalf("expected forced revalidation to re-run hits code=%d out:\n%s\nerr:\n%s", code, out, errOut)
+	if code != 0 || !strings.Contains(out, "tc: 2 files, 1 cached, 1 run") {
+		t.Fatalf("expected forced revalidation to re-run one hit code=%d out:\n%s\nerr:\n%s", code, out, errOut)
 	}
 
 	// Config revalidateRate=1.0 forces revalidation unless --no-revalidate is passed.
@@ -142,7 +142,7 @@ func TestVitestRevalidationQuarantineAndClear(t *testing.T) {
 	assertExplainContains(t, projDir, flakyRel, "quarantined", "likely flaky or depends on an untracked input")
 
 	// 4. Even after counter is removed so the test passes, quarantined file is never cached.
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		_ = os.Remove(filepath.Join(counterDir, counterMarkerName))
 		code, out, _ = runVitestWithOpts(t, runner.RunOptions{
 			WorkDir:      projDir,

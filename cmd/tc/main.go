@@ -83,6 +83,8 @@ func runCLI(args []string, workDir string, stdout, stderr io.Writer) int {
 		return runVerify(args[1:], workDir, stdout, stderr)
 	case string(cmdLog):
 		return runLog(args[1:], workDir, stdout, stderr)
+	case "report":
+		return runReport(args[1:], workDir, stdout, stderr)
 	case string(cmdScriptShell):
 		return runScriptShell(args[1:], workDir, stdout, stderr)
 	case string(cmdClaudeHook):
@@ -124,6 +126,7 @@ func printUsage(w io.Writer) {
 		"  tc verify [vitest args] [files...]",
 		"  tc quarantine [--clear <file>]",
 		"  tc log [-n <runs>] [--anomalies] [--errors] [--repo <path>] [--json] [--run <id>]",
+		"  tc report [--since <7d|24h|date>] [--repo <path>] [--json | --markdown]",
 		"  tc script-shell -c <command>   (npm/pnpm script shell, installed as tc-shell)",
 		"  tc claude-hook                 (Claude Code PreToolUse hook, reads JSON on stdin)",
 		"  tc doctor                      (check the install, the integrations and logged failures)",

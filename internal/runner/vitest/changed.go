@@ -4,9 +4,10 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"os/exec"
 	"path/filepath"
 	"strings"
+
+	"github.com/chsotelo/testcache/internal/fingerprint"
 )
 
 // changedFiles lists the files `vitest --changed [since]` treats as changed, the way Vitest's
@@ -45,7 +46,10 @@ func changedFiles(ctx context.Context, projRoot, since string) ([]string, error)
 
 // gitLines runs git in dir and splits its output on NUL or newline, dropping empty entries.
 func gitLines(ctx context.Context, dir string, args ...string) ([]string, error) {
-	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...)
+	cmd, ok := fingerprint.WorkTreeGitCommand(ctx, dir, args...)
+	if !ok {
+		return nil, fmt.Errorf("git %s: cannot turn off the content filters of %s", strings.Join(args, " "), dir)
+	}
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	raw, err := cmd.Output()

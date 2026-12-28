@@ -266,7 +266,7 @@ func TestVitestCacheEndToEnd(t *testing.T) {
 	}
 	writeFixtureFile(t, filepath.Join(projDir, "tests", "b.test.ts"),
 		strings.ReplaceAll(string(origB), "toBe(12)", "toBe(999)"))
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		code, out, _ := runVitestFixture(t, projDir, false, "tests/b.test.ts")
 		if code == 0 || !strings.Contains(out, "tc: 1 file, 0 cached, 1 run") {
 			t.Fatalf("failing run %d should not be cached, code=%d out:\n%s", i+1, code, out)
@@ -283,7 +283,7 @@ func TestVitestConcurrentDedup(t *testing.T) {
 	errs := make([]string, n)
 	codes := make([]int, n)
 
-	for i := 0; i < n; i++ {
+	for i := range n {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
@@ -297,7 +297,7 @@ func TestVitestConcurrentDedup(t *testing.T) {
 
 	runs := 0
 	hits := 0
-	for i := 0; i < n; i++ {
+	for i := range n {
 		if codes[i] != 0 {
 			t.Fatalf("worker %d failed code=%d out=%s err=%s", i, codes[i], outs[i], errs[i])
 		}

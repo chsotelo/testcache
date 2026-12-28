@@ -72,7 +72,7 @@ var vitestOptions = buildOptionTable()
 func buildOptionTable() map[string]optSpec {
 	table := map[string]optSpec{}
 	add := func(spec optSpec, names string) {
-		for _, name := range strings.Fields(names) {
+		for name := range strings.FieldsSeq(names) {
 			table[name] = spec
 		}
 	}
