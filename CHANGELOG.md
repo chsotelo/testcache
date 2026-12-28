@@ -2,7 +2,7 @@
 
 All notable changes to testcache (`tc`) are recorded here.
 
-## Unreleased
+## v0.6.0 - 2026-12-28
 
 ### Changed
 
